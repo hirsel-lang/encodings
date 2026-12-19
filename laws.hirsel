@@ -1,0 +1,274 @@
+fn unhex(s: String) -> Bytes {
+    let mut out: Bytes = list.new()
+    assert(std.hex.decode(mut out, string.as_bytes(s)))
+    take out
+}
+
+fn rfc32(data: Bytes, kind: base32.Alphabet, encoded: String) {
+    assert(base32.encode(data, kind, base32.Padded) == encoded)
+    assert(result.unwrap(base32.decode(encoded, kind, base32.Padded)) == data)
+    let n = option.unwrap_or(string.find(encoded, 0, "="), string.byte_len(encoded))
+    let bare = string.slice(encoded, 0, n)
+    assert(base32.encode(data, kind, base32.Unpadded) == bare)
+    assert(result.unwrap(base32.decode(bare, kind, base32.Unpadded)) == data)
+}
+
+@test
+fn rfc4648_section_10() -> Result[(), ()] {
+    rfc32(b"", base32.Standard, "")
+    rfc32(b"f", base32.Standard, "MY======")
+    rfc32(b"fo", base32.Standard, "MZXQ====")
+    rfc32(b"foo", base32.Standard, "MZXW6===")
+    rfc32(b"foob", base32.Standard, "MZXW6YQ=")
+    rfc32(b"fooba", base32.Standard, "MZXW6YTB")
+    rfc32(b"foobar", base32.Standard, "MZXW6YTBOI======")
+    rfc32(b"", base32.Hex, "")
+    rfc32(b"f", base32.Hex, "CO======")
+    rfc32(b"fo", base32.Hex, "CPNG====")
+    rfc32(b"foo", base32.Hex, "CPNMU===")
+    rfc32(b"foob", base32.Hex, "CPNMUOG=")
+    rfc32(b"fooba", base32.Hex, "CPNMUOJ1")
+    rfc32(b"foobar", base32.Hex, "CPNMUOJ1E8======")
+    Ok(())
+}
+
+@test
+fn base32_rejects_bad_quantum_lengths_and_nonzero_tail_bits() -> Result[(), ()] {
+    for s in ["MZ======", "MZXR====", "MZXW7===", "MZXW6YR="] {
+        assert(
+            result.err(base32.decode(s, base32.Standard, base32.Padded))
+                == Some(base32.NonCanonical),
+        )
+    }
+    for s in ["CP", "CPNH", "CPNMV", "CPNMUOH"] {
+        assert(
+            result.err(base32.decode(s, base32.Hex, base32.Unpadded)) == Some(base32.NonCanonical),
+        )
+    }
+    for s in ["M", "MZX", "MZXW6Y", "MY=", "my", "MY ", "M0", "M1", "M8", "M9"] {
+        assert(result.ok(base32.decode(s, base32.Standard, base32.Unpadded)) == None)
+    }
+    for s in [
+        "MY",
+        "MY=====",
+        "MY=======",
+        "=MY=====",
+        "M=Y=====",
+        "========",
+        "MY==============",
+        "M=======",
+        "MZX=====",
+        "MZXW6Y==",
+        "my======",
+    ] {
+        assert(result.ok(base32.decode(s, base32.Standard, base32.Padded)) == None)
+    }
+    Ok(())
+}
+
+@test
+fn crockford_aliases_preserve_padding_rules() -> Result[(), ()] {
+    assert(base32.encode_crockford(b"foobar") == "CSQPYRK1E8")
+    assert(result.unwrap(base32.decode_crockford("csq-pyrk-le8", true)) == b"foobar")
+    assert(base32.encode_crockford(b"\x08") == "10")
+    for s in ["1O", "lo", "i0", "L0", "IO"] {
+        assert(result.unwrap(base32.decode_crockford(s, false)) == b"\x08")
+    }
+    assert(result.err(base32.decode_crockford("1-0", false)) == Some(base32.InvalidDigit))
+    assert(result.err(base32.decode_crockford("u0", true)) == Some(base32.InvalidDigit))
+    assert(result.err(base32.decode_crockford("1-1", true)) == Some(base32.NonCanonical))
+    Ok(())
+}
+
+fn bitcoin(hex: String, expected: String) {
+    let data = unhex(hex)
+    assert(base58.encode(data, base58.Bitcoin) == expected)
+    assert(result.unwrap(base58.decode(expected, base58.Bitcoin)) == data)
+}
+
+@test
+fn bitcoin_core_base58() -> Result[(), ()] {
+    bitcoin("", "")
+    bitcoin("61", "2g")
+    bitcoin("626262", "a3gV")
+    bitcoin("636363", "aPEr")
+    bitcoin("73696d706c792061206c6f6e6720737472696e67", "2cFupjhnEsSn59qHXstmK2ffpLv2")
+    bitcoin(
+        "00eb15231dfceb60925886b67d065299925915aeb172c06647",
+        "1NS17iag9jJgTHD1VXjvLCEnZuQ3rJDE9L",
+    )
+    bitcoin("516b6fcd0f", "ABnLTmg")
+    bitcoin("bf4f89001e670274dd", "3SEo3LWLoPntC")
+    bitcoin("572e4794", "3EFU7m")
+    bitcoin("ecac89cad93923c02321", "EJDM8drfXA6uyA")
+    bitcoin("10c8511e", "Rt5zm")
+    bitcoin("00000000000000000000", "1111111111")
+    bitcoin(
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "1111111111111111111111111111111111111111",
+    )
+    bitcoin(
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000001",
+        "1111111111111111111111111111111111111112",
+    )
+    bitcoin(
+        "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ec39d04c37e71e5d591881f6",
+        "111111111111111111111111111111111111111111111111111111111111111111111111111111111111115TYzLYH1udmLdzCLM",
+    )
+    bitcoin(
+        "000111d38e5fc9071ffcd20b4a763cc9ae4f252bb4e48fd66a835e252ada93ff480d6dd43dc62a641155a5",
+        "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz",
+    )
+    bitcoin(
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+        "1cWB5HCBdLjAuqGGReWE3R3CguuwSjw6RHn39s2yuDRTS5NsBgNiFpWgAnEx6VQi8csexkgYw3mdYrMHr8x9i7aEwP8kZ7vccXWqKDvGv3u1GxFKPuAkn8JCPPGDMf3vMMnbzm6Nh9zh1gcNsMvH3ZNLmP5fSG6DGbbi2tuwMWPthr4boWwCxf7ewSgNQeacyozhKDDQQ1qL5fQFUW52QKUZDZ5fw3KXNQJMcNTcaB723LchjeKun7MuGW5qyCBZYzA1KjofN1gYBV3NqyhQJ3Ns746GNuf9N2pQPmHz4xpnSrrfCvy6TVVz5d4PdrjeshsWQwpZsZGzvbdAdN8MKV5QsBDY",
+    )
+    bitcoin("271F359E", "zzzzy")
+    bitcoin("271F359F", "zzzzz")
+    bitcoin("271F35A0", "211111")
+    bitcoin("271F35A1", "211112")
+    Ok(())
+}
+
+@test
+fn distinct_alphabets_and_excluded_digits() -> Result[(), ()] {
+    let wire = "112BfUPJGMeSrM59QhwSTLj2EEPkV2"
+    let data = b"\x00\x00simply a long string"
+    assert(base58.encode(data, base58.Flickr) == wire)
+    assert(result.unwrap(base58.decode(wire, base58.Flickr)) == data)
+    bitcoin("768320", "good")
+    bitcoin("971a55", "skip")
+    for s in [
+        "invalid",
+        "invalid\u{0}",
+        "\u{0}invalid",
+        "bad0IOl",
+        "goodbad0IOl",
+        "good\u{0}bad0IOl",
+        " skip ",
+        "0",
+        "O",
+        "I",
+        "l",
+        " 2g",
+        "2g\n",
+        "1é",
+        "1\t1",
+    ] {
+        assert(result.ok(base58.decode(s, base58.Bitcoin)) == None)
+        assert(result.ok(base58.decode(s, base58.Flickr)) == None)
+    }
+    Ok(())
+}
+
+fn checked58(hex: String, expected: String) {
+    let data = unhex(hex)
+    assert(base58check.encode(data) == expected)
+    assert(result.unwrap(base58check.decode(expected)) == data)
+}
+
+@test
+fn base58check_addresses_and_leading_zeroes() -> Result[(), ()] {
+    checked58("00a31c06bd463e3923bc1aadbde48b16976c080717", "1FsSia9rv4NeEwvJ2GvXrX7LyxYspbN2mo")
+    checked58("05373b819a068f32b7a6b38b6b38729647cfde01c2", "36j4NfKv6Akva9amjWrLG6MuSQym1GuEmm")
+    checked58("6fce28b26c57472737f5c3561a1761185bd8589a43", "mzK2FFDEhxqHcmrJw1ysqFkVyhUULo45hZ")
+    checked58("c4ce0bba75891ff9ec60148d4bd4a09ee2dc5c9331", "2NC2hEhe28ULKAJkW5MjZ3jtTMJdvXmByvK")
+    checked58("6fb4110ba93ac54afc14da3bdd19614774a2d55d29", "mww4LvqtTMKvmeQvizPz2EQv26xTneWrbg")
+    checked58("c45e5a35ab44b3efaea5129ba22b88ba3e29766145", "2N1r7aC69VHeE7yQJPDLi9T1PYq4wnwvjuT")
+    checked58("6ffdeca3b08e38af53d7c4c60e3ad208ce50664410", "n4fajahJrAuKbN7uNsKjLjQkz9Qn5ewJXQ")
+    checked58("c436e9f191e0b75036a77f65e2eaa4752443233fbe", "2MxFajLApXpYk4VodBSZSt7rw8y4ryABkfA")
+    checked58("00a19331b7b2627e663e25a7b001e4c0dcc5e21bc7", "1FjL87pn8ky6Vbavd1ZHeChRXtoxwRGCRd")
+    checked58("056c382dcdf5b284760c8e3fead91f7422cd76aa87", "3BZECeAH8gSKkjrTx8PwMrNQBLG18yHpvf")
+    checked58("6ffc8f9851f3c1e4719cd0b8e4816dd4e88c72e528", "n4YNbYuFdPwFrxSP8sjHFbAhUbLMUiY9jE")
+    checked58("c4bedc797342c03fd7a346c4c7857ca03d467013b6", "2NAeQVZayzVFAtgeC3iYJsjpjWDmsDph71A")
+    checked58("6f493c455551e48a1423263b62b127b436106a6854", "mnCBpkNMJEJLehgdEkzSo2eioniyJMxLpZ")
+    checked58("c48a776a0f34d56b63e7c595f2b205dbe1c393617a", "2N5sNHomeNJDZv67AcFx9ES7FBZY4jx9KDA")
+    checked58("6f01f15a4cc063dae4f4d56b89bfbc8bcc9ae5387c", "mfhE6jAUwjUDNZhaX1PAsDTKfneQF2Nshc")
+    checked58("c438456f7c076356abadcc67b92ad777eb20fb9f88", "2MxNm1VHyVU4RuP3u1c1v5aQLk2dQjwy1Qk")
+    checked58("00a614da54daacdb8861f451a0b7e3c27cdf8a099e", "1G9A9j6W8TLuh6dEeVwWeyibK1Uc5MfVFV")
+    checked58("05113ca1afeb49ff3abf176ffa19c2a2b4df19712a", "33GA3ZXbw5o5HeUrBEaqkWXFYYZmdxGRRP")
+    checked58("6fb14ce7070b53cb0e4b5b5f6e253e876990aeca2e", "mwgS2HRbjyfYxFnR1nF9VKLvmdgMfFBmGq")
+    checked58("c42b2c149cde619eae3d7fe995243b76a3417541aa", "2MwBVrJQ76BdaGD76CTmou8cZzQYLpe4NqU")
+    checked58("6f02e6cd77e649ad8b281271f158fc964ca3f66cb0", "mfnJ8tEkqKNFE5YaHTXFxyHk2mnDK2fvDh")
+    checked58("c44074d84d32ff62da7b1b3c61925b934bfeb34b05", "2My83D67ir7K8PPzeT6mE2oth3ZwNTVRS9F")
+    checked58("68656c6c6f20776f726c64", "3vQB7B6MrGQZaxCuFg4oh")
+    checked58("", "3QJmnh")
+    checked58("00", "1Wh4bh")
+    checked58("000000", "11146EAsf")
+    checked58("000068656c6c6f", "112L5B5yqsz2g67")
+    checked58("000000000000000000000000000000000000000000", "1111111111111111111114oLvT2")
+    Ok(())
+}
+
+@test
+fn base58check_rejects_changes_to_payload_or_checksum() -> Result[(), ()] {
+    for s in ["3vQB7B6MrGQZaxCuFg4oh0IOl", "3vQB7B6MrGQZaxCuFg4oh\u{0}0IOl"] {
+        assert(result.err(base58check.decode(s)) == Some(base58check.InvalidDigit))
+    }
+    for s in [
+        "3vQB7B6MrGQZaxCuFg4oi",
+        "2NDNP7GY59tTJPZTpbkprhM9SR99Nn5rUs7",
+        "112L5B5yqsz2g68",
+        "12L5B5yqsz2g67",
+        "1112L5B5yqsz2g67",
+        "112L5B5ypsz2g67",
+        "1111",
+    ] {
+        assert(result.err(base58check.decode(s)) == Some(base58check.BadChecksum))
+    }
+    assert(result.err(base58check.decode("111")) == Some(base58check.TooShort))
+    assert(result.err(base58check.decode("10")) == Some(base58check.InvalidDigit))
+    Ok(())
+}
+
+@test
+fn z85_network_order_and_full_word_boundary() -> Result[(), ()] {
+    let data = unhex("864fd26fb559f75b")
+    assert(result.unwrap(base85.encode_z85(data)) == "HelloWorld")
+    assert(result.unwrap(base85.decode_z85("HelloWorld")) == data)
+    assert(result.unwrap(base85.decode_z85("00000%nSc0")) == unhex("00000000ffffffff"))
+    assert(result.err(base85.decode_z85("%nSc1")) == Some(base85.Overflow))
+    assert(result.err(base85.decode_z85("#####")) == Some(base85.Overflow))
+    assert(result.err(base85.encode_z85(b"foo")) == Some(base85.InvalidLength))
+    assert(result.err(base85.decode_z85("0000")) == Some(base85.InvalidLength))
+    assert(result.err(base85.decode_z85("0000_")) == Some(base85.InvalidDigit))
+    Ok(())
+}
+
+fn adobe(data: Bytes, expected: String) {
+    assert(base85.encode_ascii85(data, false) == expected)
+    assert(result.unwrap(base85.decode_ascii85(expected)) == data)
+}
+
+@test
+fn ascii85_partial_blocks_frames_and_zeroes() -> Result[(), ()] {
+    adobe(b"", "")
+    adobe(b"f", "Ac")
+    adobe(b"fo", "Ao@")
+    adobe(b"foo", "AoDS")
+    adobe(b"foob", "AoDTs")
+    adobe(b"foobar", "AoDTs@<)")
+    adobe(unhex("ff"), "rr")
+    adobe(unhex("ffff"), "s8N")
+    adobe(unhex("ffffff"), "s8W*")
+    adobe(unhex("ffffffff"), "s8W-!")
+    adobe(unhex("00000000000000"), "z!!!!")
+    assert(base85.encode_ascii85(b"hello", true) == "<~BOu!rDZ~>")
+    assert(result.unwrap(base85.decode_ascii85(" \t<~BOu!\nr D Z~>\r")) == b"hello")
+    assert(result.unwrap(base85.decode_ascii85("<~~>")) == b"")
+    Ok(())
+}
+
+@test
+fn ascii85_rejects_ambiguous_tails_and_overflow() -> Result[(), ()] {
+    for s in ["!!!!!", "!#", "!!#", "!!!#"] {
+        assert(result.err(base85.decode_ascii85(s)) == Some(base85.NonCanonical))
+    }
+    for s in ["s8W-\"", "uuuuu", "uu", "<~uuuu~>"] {
+        assert(result.err(base85.decode_ascii85(s)) == Some(base85.Overflow))
+    }
+    for s in ["<~", "<~z", "~>", "<~>", "<~z~>z", "z~>", "A", "Az", "Azz", "v!", "y", "z!"] {
+        assert(result.ok(base85.decode_ascii85(s)) == None)
+    }
+    Ok(())
+}

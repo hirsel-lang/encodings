@@ -1,0 +1,37 @@
+//! Bitcoin Base58Check. The payload includes any caller-defined version bytes.
+
+pub type Error: key + send = InvalidDigit | TooShort | BadChecksum
+
+fn checksum(data: Bytes) -> Inline[u8, 32] {
+    let first = std.sha256.hash(data)
+    let mut second = std.sha256.start()
+    for i in 0u64 .. 32 {
+        std.sha256.add_byte(mut second, first[i])
+    }
+    std.sha256.finish(second)
+}
+
+pub fn encode(data: Bytes) -> String {
+    let mut raw = clone(data)
+    let digest = checksum(data)
+    for i in 0u64 .. 4 {
+        list.push(mut raw, digest[i])
+    }
+    base58.encode(raw, base58.Bitcoin)
+}
+
+pub fn decode(text: String) -> Result[Bytes, Error] {
+    let mut raw = base58.decode(text, base58.Bitcoin) ?=> |_| InvalidDigit
+    if list.len(raw) < 4 {
+        return Error(TooShort)
+    }
+    let n = list.len(raw) - 4
+    let digest = checksum(list.slice(raw, 0, n))
+    for i in 0u64 .. 4 {
+        if raw[n + i] != digest[i] {
+            return Error(BadChecksum)
+        }
+    }
+    list.truncate(mut raw, n)
+    Ok(take raw)
+}

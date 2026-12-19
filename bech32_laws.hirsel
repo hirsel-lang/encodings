@@ -1,0 +1,255 @@
+fn valid32(text: String, kind: bech32.Variant) {
+    let v = result.unwrap(bech32.decode(text))
+    assert(v.variant == kind)
+    let mut lower = string.new()
+    string.push_lower(mut lower, text)
+    assert(result.unwrap(bech32.encode(v.hrp, v.data, kind)) == lower)
+}
+
+fn invalid32(data: Bytes) {
+    assert(result.ok(bech32.decode_bytes(data, 90)) == None)
+}
+
+// Witness version and network rules belong to the consumer, independent of the wire codec.
+fn witness(text: String, modern: bool) -> Option[Bytes] {
+    let Ok(v) = bech32.decode(text) else {
+        return None
+    }
+    if (v.hrp != "bc" && v.hrp != "tb") || list.len(v.data) == 0 {
+        return None
+    }
+    let version = v.data[0]
+    if version > 16 {
+        return None
+    }
+    let use_m = modern && version != 0
+    if use_m != (v.variant == bech32.Bech32m) {
+        return None
+    }
+    let words = list.slice(v.data, 1, list.len(v.data))
+    let Ok(program) = bech32.convert_bits(words, 5, 8, false) else {
+        return None
+    }
+    let n = list.len(program)
+    if n < 2 || n > 40 || (version == 0 && n != 20 && n != 32) {
+        return None
+    }
+    assert(result.unwrap(bech32.convert_bits(program, 8, 5, true)) == words)
+    let mut script: Bytes = list.new()
+    list.push(
+        mut script,
+        if version == 0 {
+            0
+        } else {
+            version + 80
+        },
+    )
+    list.push(mut script, int.narrow(n))
+    list.append(mut script, program)
+    Some(take script)
+}
+
+@test
+fn bip0173_wire_vectors() -> Result[(), ()] {
+    valid32("A12UEL5L", bech32.Bech32)
+    valid32("a12uel5l", bech32.Bech32)
+    valid32(
+        "an83characterlonghumanreadablepartthatcontainsthenumber1andtheexcludedcharactersbio1tt5tgs",
+        bech32.Bech32,
+    )
+    valid32("abcdef1qpzry9x8gf2tvdw0s3jn54khce6mua7lmqqqxw", bech32.Bech32)
+    valid32(
+        "11qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqc8247j",
+        bech32.Bech32,
+    )
+    valid32("split1checkupstagehandshakeupstreamerranterredcaperred2y9e3w", bech32.Bech32)
+    valid32("?1ezyfcl", bech32.Bech32)
+    invalid32(b"\x201nwldj5")
+    invalid32(b"\x7F1axkwrx")
+    invalid32(b"\x801eym55h")
+    invalid32(
+        b"an84characterslonghumanreadablepartthatcontainsthenumber1andtheexcludedcharactersbio1569pvx",
+    )
+    invalid32(b"pzry9x0s0muk")
+    invalid32(b"1pzry9x0s0muk")
+    invalid32(b"x1b4n0q5v")
+    invalid32(b"li1dgmt3")
+    invalid32(b"de1lg7wt\xff")
+    invalid32(b"A1G7SGD8")
+    invalid32(b"10a06t8")
+    invalid32(b"1qzzfhee")
+    Ok(())
+}
+
+@test
+fn bip0173_witness_vectors() -> Result[(), ()] {
+    assert(
+        witness("BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4", false)
+            == Some(unhex("0014751e76e8199196d454941c45d1b3a323f1433bd6")),
+    )
+    assert(
+        witness("tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7", false)
+            == Some(unhex("00201863143c14c5166804bd19203356da136c985678cd4d27a1b8c6329604903262")),
+    )
+    assert(
+        witness("bc1pw508d6qejxtdg4y5r3zarvary0c5xw7kw508d6qejxtdg4y5r3zarvary0c5xw7k7grplx", false)
+            == Some(unhex(
+                "5128751e76e8199196d454941c45d1b3a323f1433bd6751e76e8199196d454941c45d1b3a323f1433bd6",
+            )),
+    )
+    assert(witness("BC1SW50QA3JX3S", false) == Some(unhex("6002751e")))
+    assert(
+        witness("bc1zw508d6qejxtdg4y5r3zarvaryvg6kdaj", false)
+            == Some(unhex("5210751e76e8199196d454941c45d1b3a323")),
+    )
+    assert(
+        witness("tb1qqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesrxh6hy", false)
+            == Some(unhex("0020000000c4a5cad46221b2a187905e5266362b99d5e91c6ce24d165dab93e86433")),
+    )
+    assert(witness("tc1qw508d6qejxtdg4y5r3zarvary0c5xw7kg3g4ty", false) == None)
+    assert(witness("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t5", false) == None)
+    assert(witness("BC13W508D6QEJXTDG4Y5R3ZARVARY0C5XW7KN40WF2", false) == None)
+    assert(witness("bc1rw5uspcuh", false) == None)
+    assert(
+        witness(
+            "bc10w508d6qejxtdg4y5r3zarvary0c5xw7kw508d6qejxtdg4y5r3zarvary0c5xw7kw5rljs90",
+            false,
+        )
+            == None,
+    )
+    assert(witness("BC1QR508D6QEJXTDG4Y5R3ZARVARYV98GJ9P", false) == None)
+    assert(witness("tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sL5k7", false) == None)
+    assert(witness("bc1zw508d6qejxtdg4y5r3zarvaryvqyzf3du", false) == None)
+    assert(witness("tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3pjxtptv", false) == None)
+    assert(witness("bc1gmk9yu", false) == None)
+    Ok(())
+}
+
+@test
+fn bip0350_wire_vectors() -> Result[(), ()] {
+    valid32("A1LQFN3A", bech32.Bech32m)
+    valid32("a1lqfn3a", bech32.Bech32m)
+    valid32(
+        "an83characterlonghumanreadablepartthatcontainsthetheexcludedcharactersbioandnumber11sg7hg6",
+        bech32.Bech32m,
+    )
+    valid32("abcdef1l7aum6echk45nj3s0wdvt2fg8x9yrzpqzd3ryx", bech32.Bech32m)
+    valid32(
+        "11llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllludsr8",
+        bech32.Bech32m,
+    )
+    valid32("split1checkupstagehandshakeupstreamerranterredcaperredlc445v", bech32.Bech32m)
+    valid32("?1v759aa", bech32.Bech32m)
+    invalid32(b"\x201xj0phk")
+    invalid32(b"\x7F1g6xzxy")
+    invalid32(b"\x801vctc34")
+    invalid32(
+        b"an84characterslonghumanreadablepartthatcontainsthetheexcludedcharactersbioandnumber11d6pts4",
+    )
+    invalid32(b"qyrz8wqd2c9m")
+    invalid32(b"1qyrz8wqd2c9m")
+    invalid32(b"y1b0jsk6g")
+    invalid32(b"lt1igcx5c0")
+    invalid32(b"in1muywd")
+    invalid32(b"mm1crxm3i")
+    invalid32(b"au1s5cgom")
+    invalid32(b"M1VUXWEZ")
+    invalid32(b"16plkw9")
+    invalid32(b"1p2gdwpf")
+    Ok(())
+}
+
+@test
+fn bip0350_witness_vectors() -> Result[(), ()] {
+    assert(
+        witness("BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4", true)
+            == Some(unhex("0014751e76e8199196d454941c45d1b3a323f1433bd6")),
+    )
+    assert(
+        witness("tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7", true)
+            == Some(unhex("00201863143c14c5166804bd19203356da136c985678cd4d27a1b8c6329604903262")),
+    )
+    assert(
+        witness("bc1pw508d6qejxtdg4y5r3zarvary0c5xw7kw508d6qejxtdg4y5r3zarvary0c5xw7kt5nd6y", true)
+            == Some(unhex(
+                "5128751e76e8199196d454941c45d1b3a323f1433bd6751e76e8199196d454941c45d1b3a323f1433bd6",
+            )),
+    )
+    assert(witness("BC1SW50QGDZ25J", true) == Some(unhex("6002751e")))
+    assert(
+        witness("bc1zw508d6qejxtdg4y5r3zarvaryvaxxpcs", true)
+            == Some(unhex("5210751e76e8199196d454941c45d1b3a323")),
+    )
+    assert(
+        witness("tb1qqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesrxh6hy", true)
+            == Some(unhex("0020000000c4a5cad46221b2a187905e5266362b99d5e91c6ce24d165dab93e86433")),
+    )
+    assert(
+        witness("tb1pqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesf3hn0c", true)
+            == Some(unhex("5120000000c4a5cad46221b2a187905e5266362b99d5e91c6ce24d165dab93e86433")),
+    )
+    assert(
+        witness("bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0", true)
+            == Some(unhex("512079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")),
+    )
+    assert(witness("tc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vq5zuyut", true) == None)
+    assert(witness("bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqh2y7hd", true) == None)
+    assert(witness("tb1z0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqglt7rf", true) == None)
+    assert(witness("BC1S0XLXVLHEMJA6C4DQV22UAPCTQUPFHLXM9H8Z3K2E72Q4K9HCZ7VQ54WELL", true) == None)
+    assert(witness("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kemeawh", true) == None)
+    assert(witness("tb1q0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vq24jc47", true) == None)
+    assert(witness("bc1p38j9r5y49hruaue7wxjce0updqjuyyx0kh56v8s25huc6995vvpql3jow4", true) == None)
+    assert(witness("BC130XLXVLHEMJA6C4DQV22UAPCTQUPFHLXM9H8Z3K2E72Q4K9HCZ7VQ7ZWS8R", true) == None)
+    assert(witness("bc1pw5dgrnzv", true) == None)
+    assert(
+        witness(
+            "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7v8n0nx0muaewav253zgeav",
+            true,
+        )
+            == None,
+    )
+    assert(witness("BC1QR508D6QEJXTDG4Y5R3ZARVARYV98GJ9P", true) == None)
+    assert(witness("tb1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vq47Zagq", true) == None)
+    assert(
+        witness("bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7v07qwwzcrf", true) == None,
+    )
+    assert(witness("tb1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vpggkg4j", true) == None)
+    assert(witness("bc1gmk9yu", true) == None)
+    Ok(())
+}
+
+@test
+fn lengths_case_hrp_and_checksum_selection() -> Result[(), ()] {
+    assert(result.unwrap(bech32.encode("A", b"", bech32.Bech32m)) == "a1lqfn3a")
+    assert(result.err(bech32.decode("a12UEL5L")) == Some(bech32.MixedCase))
+    assert(result.err(bech32.encode("Ab", b"", bech32.Bech32)) == Some(bech32.MixedCase))
+    for hrp in ["", " ", "é", "a b"] {
+        assert(result.err(bech32.encode(hrp, b"", bech32.Bech32)) == Some(bech32.InvalidHrp))
+    }
+    let words: Bytes = list.filled(83, 0)
+    assert(result.err(bech32.encode("1", words, bech32.Bech32)) == Some(bech32.TooLong))
+    let wire = result.unwrap(bech32.encode_limit("1", words, bech32.Bech32, 91))
+    assert(string.byte_len(wire) == 91)
+    assert(result.err(bech32.decode(wire)) == Some(bech32.TooLong))
+    let parsed = result.unwrap(bech32.decode_limit(wire, 91))
+    assert(parsed.hrp == "1" && parsed.data == words && parsed.variant == bech32.Bech32)
+    let mut long = string.new()
+    string.push_repeat(mut long, "a", 84)
+    assert(
+        result.err(bech32.encode_limit(long, b"", bech32.Bech32m, 91)) == Some(bech32.InvalidHrp),
+    )
+    assert(result.err(bech32.encode("a", b"\x20", bech32.Bech32)) == Some(bech32.InvalidDigit))
+    assert(result.err(bech32.decode("a12uel5q")) == Some(bech32.BadChecksum))
+    Ok(())
+}
+
+@test
+fn bit_conversion_validates_source_width_and_tail() -> Result[(), ()] {
+    assert(result.unwrap(bech32.convert_bits(b"\xff", 8, 5, true)) == b"\x1f\x1c")
+    assert(result.unwrap(bech32.convert_bits(b"\x1f\x1c", 5, 8, false)) == b"\xff")
+    assert(result.err(bech32.convert_bits(b"\x1f\x1d", 5, 8, false)) == Some(bech32.NonCanonical))
+    assert(result.err(bech32.convert_bits(b"\x00", 5, 8, false)) == Some(bech32.InvalidLength))
+    assert(result.err(bech32.convert_bits(b"\x20", 5, 8, false)) == Some(bech32.InvalidDigit))
+    assert(result.err(bech32.convert_bits(b"", 0, 5, true)) == Some(bech32.InvalidWidth))
+    Ok(())
+}

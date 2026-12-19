@@ -1,0 +1,245 @@
+//! RFC 3492 Bootstring over Unicode scalars. Domain helpers operate on one label.
+
+pub type Error: key + send = InvalidDigit | InvalidDelta | InvalidScalar | Overflow | InvalidLabel
+
+const MAX: u64 = 0xffffffffffffffff
+
+fn adapt(delta: u64, count: u64, first: bool) -> u64 {
+    let mut d = if first {
+        delta / 700
+    } else {
+        delta / 2
+    }
+    d += d / count
+    let mut k = 0u64
+    while d > 455 {
+        d /= 35
+        k += 36
+    }
+    k + (36 * d) / (d + 38)
+}
+
+fn threshold(k: u64, bias: u64) -> u64 {
+    if k <= bias + 1 {
+        1
+    } else if k >= bias + 26 {
+        26
+    } else {
+        k - bias
+    }
+}
+
+fn write_delta(mut out: Bytes, delta: u64, bias: u64) {
+    let digits = b"abcdefghijklmnopqrstuvwxyz0123456789"
+    let mut q = delta
+    let mut k = 36u64
+    loop {
+        let t = threshold(k, bias)
+        if q < t {
+            list.push(mut out, digits[q])
+            return
+        }
+        list.push(mut out, digits[t + (q - t) % (36 - t)])
+        q = (q - t) / (36 - t)
+        k += 36
+    }
+}
+
+/// Preserves basic characters verbatim, omits optional case annotations on encoded scalars.
+pub fn encode(text: String) -> Result[String, Error] {
+    let mut points: List[u64] = list.new()
+    let mut out: Bytes = list.new()
+    let mut at = 0u64
+    while let Some((c, after)) = string.next_scalar(text, at) {
+        let cp: u64 = int.widen(char.to_u32(c))
+        list.push(mut points, cp)
+        if cp < 128 {
+            list.push(mut out, int.narrow(cp))
+        }
+        at = after
+    }
+    let basic = list.len(out)
+    if basic > 0 {
+        list.push(mut out, b'-')
+    }
+    let mut handled = basic
+    let mut n = 128u64
+    let mut delta = 0u64
+    let mut bias = 72u64
+    while handled < list.len(points) {
+        let mut m = 0x110000u64
+        for cp in points {
+            if cp >= n && cp < m {
+                m = cp
+            }
+        }
+        if m - n > (MAX - delta) / (handled + 1) {
+            return Error(Overflow)
+        }
+        delta += (m - n) * (handled + 1)
+        n = m
+        for cp in points {
+            if cp < n {
+                if delta == MAX {
+                    return Error(Overflow)
+                }
+                delta += 1
+            } else if cp == n {
+                write_delta(mut out, delta, bias)
+                bias = adapt(delta, handled + 1, handled == basic)
+                delta = 0
+                handled += 1
+            }
+        }
+        if delta == MAX {
+            return Error(Overflow)
+        }
+        delta += 1
+        n += 1
+    }
+    Ok(result.unwrap(string.from_utf8(take out)))
+}
+
+fn digit(b: u8) -> Result[u64, Error] {
+    if b >= b'a' && b <= b'z' {
+        return Ok(int.widen(b - b'a'))
+    }
+    if b >= b'A' && b <= b'Z' {
+        return Ok(int.widen(b - b'A'))
+    }
+    if b >= b'0' && b <= b'9' {
+        return Ok(26 + int.widen(b - b'0'))
+    }
+    Error(InvalidDigit)
+}
+
+fn read_delta(raw: Bytes, mut at: u64, old: u64, bias: u64) -> Result[u64, Error] {
+    let mut weight = 1u64
+    let mut value = old
+    let mut k = 36u64
+    while at < list.len(raw) {
+        let d = digit(raw[at])?
+        at += 1
+        if d > (MAX - value) / weight {
+            return Error(Overflow)
+        }
+        value += d * weight
+        let t = threshold(k, bias)
+        if d < t {
+            return Ok(value)
+        }
+        if weight > MAX / (36 - t) {
+            return Error(Overflow)
+        }
+        weight *= 36 - t
+        k += 36
+    }
+    Error(InvalidDelta)
+}
+
+/// Both cases of a digit have the same value. The basic prefix keeps its case.
+pub fn decode(text: String) -> Result[String, Error] {
+    let raw = string.as_bytes(text)
+    let mut points: List[char] = list.new()
+    let mut at = 0u64
+    if let Some(pos) = string.rfind(text, "-") {
+        if pos == 0 {
+            return Error(InvalidDelta)
+        }
+        for i in 0u64 .. pos {
+            if raw[i] >= 128 {
+                return Error(InvalidDigit)
+            }
+            list.push(mut points, option.unwrap(char.from_u32(int.widen(raw[i]))))
+        }
+        at = pos + 1
+    }
+    let mut n = 128u64
+    let mut bias = 72u64
+    let mut index = 0u64
+    while at < list.len(raw) {
+        let old = index
+        index = read_delta(raw, mut at, old, bias)?
+        let count = list.len(points) + 1
+        bias = adapt(index - old, count, old == 0)
+        if index / count > 0x10ffff - n {
+            return Error(InvalidScalar)
+        }
+        n += index / count
+        index %= count
+        let Some(c) = char.from_u32(int.narrow(n)) else {
+            return Error(InvalidScalar)
+        }
+        list.insert(mut points, index, c)
+        index += 1
+    }
+    let mut out = string.new()
+    for c in points {
+        string.push_char(mut out, c)
+    }
+    Ok(take out)
+}
+
+fn ace(label: String) -> bool {
+    let b = string.as_bytes(label)
+    list.len(b) >= 4
+        && (b[0] == b'x' || b[0] == b'X')
+        && (b[1] == b'n' || b[1] == b'N')
+        && b[2] == b'-'
+        && b[3] == b'-'
+}
+
+fn validate(label: String) -> Result[bool, Error] {
+    if label == "" || string.starts_with(label, "-") || string.ends_with(label, "-") {
+        return Error(InvalidLabel)
+    }
+    let mut ascii = true
+    for b in string.as_bytes(label) {
+        if b >= 128 {
+            ascii = false
+        } else if !(
+            b == b'-'
+                || (b >= b'0' && b <= b'9')
+                || (b >= b'A' && b <= b'Z')
+                || (b >= b'a' && b <= b'z')
+        ) {
+            return Error(InvalidLabel)
+        }
+    }
+    Ok(ascii)
+}
+
+/// Adds xn-- only for non-ASCII labels. The caller supplies any IDNA mapping and policy.
+pub fn encode_domain_label(label: String) -> Result[String, Error] {
+    // Every input scalar needs at least one wire byte and at most four UTF-8 bytes.
+    if string.byte_len(label) > 4 * 63 || ace(label) {
+        return Error(InvalidLabel)
+    }
+    if validate(label)? {
+        if string.byte_len(label) > 63 {
+            return Error(InvalidLabel)
+        }
+        return Ok(clone(label))
+    }
+    let mut out = string.new()
+    string.push(mut out, "xn--")
+    string.push(mut out, encode(label)?)
+    if string.byte_len(out) > 63 {
+        return Error(InvalidLabel)
+    }
+    Ok(take out)
+}
+
+pub fn decode_domain_label(label: String) -> Result[String, Error] {
+    if string.byte_len(label) > 63 || !validate(label)? {
+        return Error(InvalidLabel)
+    }
+    if !ace(label) {
+        return Ok(clone(label))
+    }
+    let decoded = decode(string.slice(label, 4, string.byte_len(label)))?
+    if validate(decoded)? || ace(decoded) {
+        return Error(InvalidLabel)
+    }
+    Ok(take decoded)
+}

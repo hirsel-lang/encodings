@@ -1,0 +1,153 @@
+//! Big-endian four-byte blocks in ZeroMQ and Adobe alphabets.
+
+pub type Error: key + send = InvalidDigit | InvalidLength | InvalidFrame | Overflow | NonCanonical
+
+fn z85() -> Bytes {
+    b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#"
+}
+
+fn render(data: Bytes, adobe: bool, framed: bool) -> String {
+    let table = z85()
+    let mut out: Bytes = list.new()
+    if framed {
+        list.append(mut out, b"<~")
+    }
+    let mut i = 0u64
+    while i < list.len(data) {
+        let mut word = 0u64
+        let mut count = 0u64
+        for _ in 0u64 .. 4 {
+            word <<= 8
+            if i < list.len(data) {
+                word |= int.widen(data[i])
+                i += 1
+                count += 1
+            }
+        }
+        if adobe && word == 0 && count == 4 {
+            list.push(mut out, b'z')
+        } else {
+            let mut divisor = 52200625u64
+            for _ in 0u64 .. count + 1 {
+                let d = word / divisor % 85
+                let b = if adobe {
+                    int.narrow(33 + d)
+                } else {
+                    table[d]
+                }
+                list.push(mut out, b)
+                divisor /= 85
+            }
+        }
+    }
+    if framed {
+        list.append(mut out, b"~>")
+    }
+    result.unwrap(string.from_utf8(take out))
+}
+
+fn emit(mut out: Bytes, word: u64, count: u64) -> Result[(), Error] {
+    if word > 0xffffffff {
+        return Error(Overflow)
+    }
+    for i in 0u64 .. count {
+        list.push(mut out, int.narrow((word >> (24 - i * 8)) & 255))
+    }
+    Ok(())
+}
+
+pub fn encode_z85(data: Bytes) -> Result[String, Error] {
+    if list.len(data) % 4 != 0 {
+        return Error(InvalidLength)
+    }
+    Ok(render(data, false, false))
+}
+
+pub fn decode_z85(text: String) -> Result[Bytes, Error] {
+    if string.byte_len(text) % 5 != 0 {
+        return Error(InvalidLength)
+    }
+    let table = z85()
+    let mut out: Bytes = list.new()
+    let mut word = 0u64
+    let mut count = 0u64
+    for b in string.as_bytes(text) {
+        let Some(d) = list.find_byte(table, 0, 85, b) else {
+            return Error(InvalidDigit)
+        }
+        word = word * 85 + d
+        count += 1
+        if count == 5 {
+            emit(mut out, word, 4)?
+            count = 0
+            word = 0
+        }
+    }
+    Ok(take out)
+}
+
+pub fn encode_ascii85(data: Bytes, framed: bool) -> String {
+    render(data, true, framed)
+}
+
+/// Accepts bare or framed text. A full zero tuple must use z, a partial one must use digits.
+pub fn decode_ascii85(text: String) -> Result[Bytes, Error] {
+    let trimmed = string.trim_ascii(text)
+    let mut raw = string.as_bytes(trimmed)
+    if list.starts_with(raw, b"<~") {
+        if list.len(raw) < 4 || !list.ends_with(raw, b"~>") {
+            return Error(InvalidFrame)
+        }
+        raw = list.slice(raw, 2, list.len(raw) - 2)
+    } else if list.ends_with(raw, b"~>") {
+        return Error(InvalidFrame)
+    }
+    let mut out: Bytes = list.new()
+    let mut word = 0u64
+    let mut count = 0u64
+    for b in raw {
+        if b == 0 || b == 9 || b == 10 || b == 12 || b == 13 || b == 32 {
+            continue
+        }
+        if b == b'z' {
+            if count != 0 {
+                return Error(InvalidDigit)
+            }
+            emit(mut out, 0, 4)?
+            continue
+        }
+        if b < 33 || b > 117 {
+            return Error(InvalidDigit)
+        }
+        word = word * 85 + int.widen(b - 33)
+        count += 1
+        if count == 5 {
+            if word == 0 {
+                return Error(NonCanonical)
+            }
+            emit(mut out, word, 4)?
+            word = 0
+            count = 0
+        }
+    }
+    if count == 1 {
+        return Error(InvalidLength)
+    }
+    if count > 1 {
+        // Fill missing digits with u, then require the zero-extended bytes to give the same prefix.
+        let mut scale = 1u64
+        for _ in count .. 5 {
+            scale *= 85
+        }
+        let filled = (word + 1) * scale - 1
+        let bits = (5 - count) * 8
+        if filled > 0xffffffff {
+            return Error(Overflow)
+        }
+        if ((filled >> bits) << bits) / scale != word {
+            return Error(NonCanonical)
+        }
+        emit(mut out, filled, count - 1)?
+    }
+    Ok(take out)
+}

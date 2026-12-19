@@ -1,0 +1,101 @@
+fn puny(text: String, encoded: String) {
+    assert(result.unwrap(punycode.encode(text)) == encoded)
+    assert(result.unwrap(punycode.decode(encoded)) == text)
+}
+
+@test
+fn rfc3492_section_7_1() -> Result[(), ()] {
+    puny("ليهمابتكلموشعربي؟", "egbpdaj6bu4bxfgehfvwxn")
+    puny("他们为什么不说中文", "ihqwcrb4cv8a8dqg056pqjye")
+    puny("他們爲什麽不說中文", "ihqwctvzc91f659drss3x8bo0yb")
+    puny("Pročprostěnemluvíčesky", "Proprostnemluvesky-uyb24dma41a")
+    puny("למההםפשוטלאמדבריםעברית", "4dbcagdahymbxekheh6e0a7fei0b")
+    puny("यहलोगहिन्दीक्योंनहींबोलसकतेहैं", "i1baa7eci9glrd9b2ae1bj0hfcgg6iyaf8o0a1dig0cd")
+    puny("なぜみんな日本語を話してくれないのか", "n8jok5ay5dzabd5bym9f0cm5685rrjetr6pdxa")
+    puny(
+        "세계의모든사람들이한국어를이해한다면얼마나좋을까",
+        "989aomsvi5e83db1d2a355cv1e0vak1dwrv93d5xbh15a0dt30a5jpsd879ccm6fea98c",
+    )
+    // The Russian example flags the first scalar with an uppercase delta digit.
+    assert(
+        result.unwrap(punycode.decode("b1abfaaepdrnnbgefbaDotcwatmq2g4l"))
+            == "почемужеонинеговорятпорусски",
+    )
+    puny("почемужеонинеговорятпорусски", "b1abfaaepdrnnbgefbadotcwatmq2g4l")
+    puny(
+        "PorquénopuedensimplementehablarenEspañol",
+        "PorqunopuedensimplementehablarenEspaol-fmd56a",
+    )
+    puny("TạisaohọkhôngthểchỉnóitiếngViệt", "TisaohkhngthchnitingVit-kjcr8268qyxafd2f1b9g")
+    puny("3年B組金八先生", "3B-ww4c5e180e575a65lsy2b")
+    puny("安室奈美恵-with-SUPER-MONKEYS", "-with-SUPER-MONKEYS-pc58ag80a8qai00g7n9n")
+    puny("Hello-Another-Way-それぞれの場所", "Hello-Another-Way--fc4qua05auwb3674vfr0b")
+    puny("ひとつ屋根の下2", "2-u9tlzr9756bt3uc0v")
+    puny("MajiでKoiする5秒前", "MajiKoi5-783gue6qz075azm5e")
+    puny("パフィーdeルンバ", "de-jg4avhby1noc0d")
+    puny("そのスピードで", "d9juau41awczczp")
+    puny("-> $1.00 <-", "-> $1.00 <--")
+    Ok(())
+}
+
+@test
+fn unicode_extremes_mixed_scripts_and_basic_delimiter() -> Result[(), ()] {
+    puny("", "")
+    puny("abc", "abc-")
+    puny("-", "--")
+    puny("παράδειγμα", "hxajbheg2az3al")
+    puny("😃", "h28h")
+    let mut last = string.new()
+    string.push_char(mut last, option.unwrap(char.from_u32(0x10ffff)))
+    puny(last, "dn32g")
+    assert(result.unwrap(punycode.decode("BCHER-KVA")) == "BüCHER")
+    Ok(())
+}
+
+@test
+fn punycode_invalid_deltas_digits_and_scalars() -> Result[(), ()] {
+    for s in ["-", "-a", "z", "abc-9"] {
+        assert(result.err(punycode.decode(s)) == Some(punycode.InvalidDelta))
+    }
+    for s in ["é-", "a_", "abc-!", "☃"] {
+        assert(result.err(punycode.decode(s)) == Some(punycode.InvalidDigit))
+    }
+    for s in ["ib9b", "zy0c", "en32g"] {
+        assert(result.err(punycode.decode(s)) == Some(punycode.InvalidScalar))
+    }
+    assert(
+        result.err(punycode.decode("9999999999999999999999999999999999999999999"))
+            == Some(punycode.Overflow),
+    )
+    Ok(())
+}
+
+fn domain(label: String, encoded: String) {
+    assert(result.unwrap(punycode.encode_domain_label(label)) == encoded)
+    assert(result.unwrap(punycode.decode_domain_label(encoded)) == label)
+}
+
+@test
+fn domain_labels_have_one_prefix_and_a_wire_limit() -> Result[(), ()] {
+    domain("bücher", "xn--bcher-kva")
+    domain("例え", "xn--r8jz45g")
+    domain("mañana", "xn--maana-pta")
+    domain("Ex-Ample", "Ex-Ample")
+    assert(result.unwrap(punycode.decode_domain_label("XN--BCHER-KVA")) == "BüCHER")
+    let mut long = string.new()
+    string.push_repeat(mut long, "a", 63)
+    domain(long, long)
+    string.push(mut long, "a")
+    assert(result.err(punycode.encode_domain_label(long)) == Some(punycode.InvalidLabel))
+    assert(result.err(punycode.decode_domain_label(long)) == Some(punycode.InvalidLabel))
+    string.clear(mut long)
+    string.push_repeat(mut long, "ü", 60)
+    assert(result.err(punycode.encode_domain_label(long)) == Some(punycode.InvalidLabel))
+    for s in ["", "-abc", "abc-", "a.b", "a b", "a_b", "xn--", "xn--abc-"] {
+        assert(result.ok(punycode.decode_domain_label(s)) == None)
+        assert(result.ok(punycode.encode_domain_label(s)) == None)
+    }
+    assert(result.ok(punycode.decode_domain_label("例え")) == None)
+    assert(result.ok(punycode.encode_domain_label("xn--bcher-kva")) == None)
+    Ok(())
+}

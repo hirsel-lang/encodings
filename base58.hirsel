@@ -1,0 +1,66 @@
+//! Base conversion in little-endian digits. Leading zeros are counted separately.
+
+pub type Alphabet: key + send = Bitcoin | Flickr
+
+pub type Error: key + send = InvalidDigit()
+
+fn alphabet(kind: Alphabet) -> Bytes {
+    match kind {
+        Bitcoin => b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz",
+        Flickr => b"123456789abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ",
+    }
+}
+
+fn accumulate(mut digits: Bytes, radix: u64, base: u64, digit: u64) {
+    let mut carry = digit
+    for i in 0u64 .. list.len(digits) {
+        let old: u64 = int.widen(digits[i])
+        carry += old * radix
+        digits[i] = int.narrow(carry % base)
+        carry /= base
+    }
+    while carry > 0 {
+        list.push(mut digits, int.narrow(carry % base))
+        carry /= base
+    }
+}
+
+pub fn encode(data: Bytes, kind: Alphabet) -> String {
+    let table = alphabet(kind)
+    let mut digits: Bytes = list.new()
+    let mut zeros = 0u64
+    for b in data {
+        if list.len(digits) == 0 && b == 0 {
+            zeros += 1
+        } else {
+            accumulate(mut digits, 256, 58, int.widen(b))
+        }
+    }
+    let mut out = list.filled(zeros, b'1')
+    for i in 0u64 .. list.len(digits) {
+        let d = digits[list.len(digits) - 1 - i]
+        list.push(mut out, table[int.widen(d)])
+    }
+    result.unwrap(string.from_utf8(take out))
+}
+
+pub fn decode(text: String, kind: Alphabet) -> Result[Bytes, Error] {
+    let table = alphabet(kind)
+    let mut digits: Bytes = list.new()
+    let mut zeros = 0u64
+    for b in string.as_bytes(text) {
+        let Some(d) = list.find_byte(table, 0, 58, b) else {
+            return Error(InvalidDigit())
+        }
+        if list.len(digits) == 0 && d == 0 {
+            zeros += 1
+        } else {
+            accumulate(mut digits, 58, 256, d)
+        }
+    }
+    for _ in 0u64 .. zeros {
+        list.push(mut digits, 0)
+    }
+    list.reverse(mut digits)
+    Ok(take digits)
+}

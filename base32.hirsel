@@ -1,0 +1,125 @@
+//! RFC 4648 byte encodings and Crockford's human-readable alphabet.
+
+pub type Alphabet: key + send = Standard | Hex
+
+pub type Padding: key + send = Padded | Unpadded
+
+pub type Error: key + send = InvalidDigit | InvalidLength | InvalidPadding | NonCanonical
+
+fn alphabet(kind: Alphabet) -> Bytes {
+    match kind {
+        Standard => b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
+        Hex => b"0123456789ABCDEFGHIJKLMNOPQRSTUV",
+    }
+}
+
+// Only unconsumed bits survive each iteration. At most twelve bits are live.
+pkg fn regroup(data: Bytes, src: u64, dst: u64, pad: bool) -> Result[Bytes, Error] {
+    let mut out: Bytes = list.new()
+    let mut bits = 0u64
+    let mut acc = 0u64
+    for byte in data {
+        let v: u64 = int.widen(byte)
+        if v >= (1u64 << src) {
+            return Error(InvalidDigit)
+        }
+        acc = (acc << src) | v
+        bits += src
+        while bits >= dst {
+            bits -= dst
+            list.push(mut out, int.narrow(acc >> bits))
+            acc &= (1u64 << bits) - 1
+        }
+    }
+    if pad && bits != 0 {
+        list.push(mut out, int.narrow(acc << (dst - bits)))
+    } else if bits >= src {
+        return Error(InvalidLength)
+    } else if acc != 0 {
+        return Error(NonCanonical)
+    }
+    Ok(take out)
+}
+
+fn render(data: Bytes, digits: Bytes, padding: Padding) -> String {
+    let mut out = result.unwrap(regroup(data, 8, 5, true))
+    for i in 0u64 .. list.len(out) {
+        let v = out[i]
+        out[i] = digits[int.widen(v)]
+    }
+    if padding == Padded {
+        while list.len(out) % 8 != 0 {
+            list.push(mut out, b'=')
+        }
+    }
+    result.unwrap(string.from_utf8(take out))
+}
+
+pub fn encode(data: Bytes, kind: Alphabet, padding: Padding) -> String {
+    render(data, alphabet(kind), padding)
+}
+
+fn read_digit(digits: Bytes, b: u8) -> Result[u8, Error] {
+    let Some(i) = list.find_byte(digits, 0, 32, b) else {
+        return Error(InvalidDigit)
+    }
+    Ok(int.narrow(i))
+}
+
+/// Requires uppercase and the exact selected padding convention.
+pub fn decode(text: String, kind: Alphabet, padding: Padding) -> Result[Bytes, Error] {
+    let raw = string.as_bytes(text)
+    let digits = alphabet(kind)
+    let mut words: Bytes = list.new()
+    let mut pads = 0u64
+    for b in raw {
+        if b == b'=' {
+            if padding == Unpadded {
+                return Error(InvalidPadding)
+            }
+            pads += 1
+        } else {
+            if pads != 0 {
+                return Error(InvalidPadding)
+            }
+            list.push(mut words, read_digit(digits, b)?)
+        }
+    }
+    if padding == Padded && (list.len(raw) % 8 != 0 || pads > 6) {
+        return Error(InvalidPadding)
+    }
+    regroup(words, 5, 8, false)
+}
+
+fn crockford() -> Bytes {
+    b"0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+}
+
+pub fn encode_crockford(data: Bytes) -> String {
+    render(data, crockford(), Unpadded)
+}
+
+/// Accepts either case, I/L as 1, O as 0, and optionally ignores hyphens.
+pub fn decode_crockford(text: String, skip_hyphens: bool) -> Result[Bytes, Error] {
+    let mut words: Bytes = list.new()
+    let digits = crockford()
+    for b in string.as_bytes(text) {
+        if skip_hyphens && b == b'-' {
+            continue
+        }
+        let c = if b >= b'a' && b <= b'z' {
+            b - 32
+        } else {
+            b
+        }
+        let d = if c == b'O' {
+            b'0'
+        } else if c == b'I' || c == b'L' {
+            b'1'
+        } else {
+            c
+        }
+        list.push(mut words, read_digit(digits, d)?)
+    }
+    regroup(words, 5, 8, false)
+}

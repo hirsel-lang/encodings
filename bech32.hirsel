@@ -1,0 +1,185 @@
+//! BIP 173 and 350. Data consists of five-bit words, excluding the checksum.
+
+pub type Variant: key + send = Bech32 | Bech32m
+
+pub type Decoded: key + send {
+    hrp: String,
+    data: Bytes,
+    variant: Variant
+}
+
+pub type Error: key + send =
+    InvalidHrp
+    | MixedCase
+    | TooLong
+    | InvalidLength
+    | InvalidDigit
+    | BadChecksum
+    | InvalidWidth
+    | NonCanonical
+
+/// Regroup most-significant bits first. Use (8, 5, true) and (5, 8, false).
+pub fn convert_bits(data: Bytes, src: u64, dst: u64, pad: bool) -> Result[Bytes, Error] {
+    if !((src == 5 && dst == 8) || (src == 8 && dst == 5)) {
+        return Error(InvalidWidth)
+    }
+    match base32.regroup(data, src, dst, pad) {
+        Ok(take out) => Ok(take out),
+        Error(base32.InvalidDigit) => Error(InvalidDigit),
+        Error(base32.NonCanonical) => Error(NonCanonical),
+        Error(_) => Error(InvalidLength),
+    }
+}
+
+fn alphabet() -> Bytes {
+    b"qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+}
+
+fn residue(variant: Variant) -> u64 {
+    match variant {
+        Bech32 => 1,
+        Bech32m => 0x2bc830a3,
+    }
+}
+
+fn step(state: u64, word: u8) -> u64 {
+    let high = state >> 25
+    let mut next = ((state & 0x1ffffff) << 5) ^ int.widen(word)
+    if high & 1 != 0 {
+        next ^= 0x3b6a57b2
+    }
+    if high & 2 != 0 {
+        next ^= 0x26508e6d
+    }
+    if high & 4 != 0 {
+        next ^= 0x1ea119fa
+    }
+    if high & 8 != 0 {
+        next ^= 0x3d4233dd
+    }
+    if high & 16 != 0 {
+        next ^= 0x2a1462b3
+    }
+    next
+}
+
+fn start(hrp: Bytes) -> u64 {
+    let mut state = 1u64
+    for b in hrp {
+        state = step(state, b >> 5)
+    }
+    state = step(state, 0)
+    for b in hrp {
+        state = step(state, b & 31)
+    }
+    state
+}
+
+fn lowercase(raw: Bytes, end_hrp: u64) -> Result[Bytes, Error] {
+    if end_hrp == 0 || end_hrp > 83 {
+        return Error(InvalidHrp)
+    }
+    let mut lower = false
+    let mut upper = false
+    let mut out: Bytes = list.new()
+    for i in 0u64 .. list.len(raw) {
+        let b = raw[i]
+        if i < end_hrp && (b < 33 || b > 126) {
+            return Error(InvalidHrp)
+        }
+        if b >= b'A' && b <= b'Z' {
+            upper = true
+            list.push(mut out, b + 32)
+        } else {
+            if b >= b'a' && b <= b'z' {
+                lower = true
+            }
+            list.push(mut out, b)
+        }
+        if lower && upper {
+            return Error(MixedCase)
+        }
+    }
+    Ok(take out)
+}
+
+pub fn encode(hrp: String, data: Bytes, variant: Variant) -> Result[String, Error] {
+    encode_limit(hrp, data, variant, 90)
+}
+
+/// Output is lowercase, including when given an all-uppercase HRP.
+pub fn encode_limit(
+    hrp: String,
+    data: Bytes,
+    variant: Variant,
+    limit: u64,
+) -> Result[String, Error] {
+    if string.byte_len(hrp) + list.len(data) + 7 > limit {
+        return Error(TooLong)
+    }
+    let mut out = lowercase(string.as_bytes(hrp), string.byte_len(hrp))?
+    let mut state = start(out)
+    list.push(mut out, b'1')
+    let digits = alphabet()
+    for word in data {
+        if word > 31 {
+            return Error(InvalidDigit)
+        }
+        state = step(state, word)
+        list.push(mut out, digits[int.widen(word)])
+    }
+    for _ in 0u64 .. 6 {
+        state = step(state, 0)
+    }
+    state ^= residue(variant)
+    for i in 0u64 .. 6 {
+        list.push(mut out, digits[(state >> (25 - i * 5)) & 31])
+    }
+    Ok(result.unwrap(string.from_utf8(take out)))
+}
+
+pub fn decode(text: String) -> Result[Decoded, Error] {
+    decode_limit(text, 90)
+}
+
+pub fn decode_limit(text: String, limit: u64) -> Result[Decoded, Error] {
+    decode_bytes(string.as_bytes(text), limit)
+}
+
+/// Validates the wire bytes before constructing a string from the HRP.
+pub fn decode_bytes(raw: Bytes, limit: u64) -> Result[Decoded, Error] {
+    let n = list.len(raw)
+    if n > limit {
+        return Error(TooLong)
+    }
+    let mut sep = n
+    while sep > 0 && raw[sep - 1] != b'1' {
+        sep -= 1
+    }
+    if sep == 0 || n - sep < 6 {
+        return Error(InvalidLength)
+    }
+    let mut buf = lowercase(raw, sep - 1)?
+    let mut state = start(list.slice(buf, 0, sep - 1))
+    let digits = alphabet()
+    let mut data: Bytes = list.new()
+    for i in sep .. n {
+        let Some(d) = list.find_byte(digits, 0, 32, buf[i]) else {
+            return Error(InvalidDigit)
+        }
+        let word: u8 = int.narrow(d)
+        state = step(state, word)
+        if i < n - 6 {
+            list.push(mut data, word)
+        }
+    }
+    let variant = if state == residue(Bech32) {
+        Bech32
+    } else if state == residue(Bech32m) {
+        Bech32m
+    } else {
+        return Error(BadChecksum)
+    }
+    list.truncate(mut buf, sep - 1)
+    Ok(Decoded(hrp: result.unwrap(string.from_utf8(take buf)), data: take data, variant: variant))
+}
