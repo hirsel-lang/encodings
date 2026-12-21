@@ -67,9 +67,9 @@ MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE.
 ## Bitcoin Improvement Proposals
 
 The general and witness address examples come from
-[BIP 173](https://github.com/bitcoin/bips/blob/master/bip-0173.mediawiki)
+[BIP 173](https://github.com/bitcoin/bips/blob/0920e60638546bbb982dd5f2b7ad21a9f4617ea6/bip-0173.mediawiki)
 by Pieter Wuille and Greg Maxwell (2017) and
-[BIP 350](https://github.com/bitcoin/bips/blob/master/bip-0350.mediawiki)
+[BIP 350](https://github.com/bitcoin/bips/blob/0920e60638546bbb982dd5f2b7ad21a9f4617ea6/bip-0350.mediawiki)
 by Pieter Wuille (2020). Both specifications use the BSD 2-Clause license.
 
 Redistribution and use in source and binary forms, with or without
@@ -94,9 +94,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## Bitcoin Core
 
-Base58 and Base58Check fixtures adapt [Bitcoin Core's test data](https://github.com/bitcoin/bitcoin/tree/master/src/test/data)
+Base58 and Base58Check fixtures adapt [Bitcoin Core's test data](https://github.com/bitcoin/bitcoin/tree/33ef812fcaa650c3baa28ac8717ed7a5ec3923d1/src/test/data)
 (base58_encode_decode.json, key_io_valid.json and key_io_invalid.json) and
-[base58_tests.cpp](https://github.com/bitcoin/bitcoin/blob/master/src/test/base58_tests.cpp).
+[base58_tests.cpp](https://github.com/bitcoin/bitcoin/blob/33ef812fcaa650c3baa28ac8717ed7a5ec3923d1/src/test/base58_tests.cpp).
 The address cases use the version byte and the address hash extracted from
 the expected script.
 

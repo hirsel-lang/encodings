@@ -97,3 +97,10 @@ Apply IDNA mapping, normalization and Unicode policy separately.
 Run `hirsel fmt --check .`, `hirsel check .`, `hirsel test . --rerun` and
 `hirsel audit --frozen`. [NOTICES.md](NOTICES.md) identifies the reference
 vectors and their licenses.
+
+Every upstream row at the pinned revisions is checked: the 32 BIP 173 and 41
+BIP 350 test vectors, the 21 rows of Bitcoin Core's
+`base58_encode_decode.json`, the 19 RFC 3492 section 7.1 samples, and the 14
+RFC 4648 section 10 Base32 and Base32hex vectors. The section 10 Base64 and
+Base16 vectors are skipped because those encodings live in `std.base64` and
+`std.hex`.
