@@ -94,7 +94,7 @@ Apply IDNA mapping, normalization and Unicode policy separately.
 
 ## Verification
 
-Run `hirsel fmt --check .`, `hirsel check .`, `hirsel test . --rerun` and
+Run `hirsel fmt --check .`, `hirsel check .`, `hirsel test . --all --rerun` and
 `hirsel audit --frozen`. [NOTICES.md](NOTICES.md) identifies the reference
 vectors and their licenses.
 
