@@ -93,15 +93,19 @@ pub fn encode_ascii85(data: Bytes, framed: bool) -> String {
 /// Accepts bare or framed text. A full zero tuple must use z, a partial one must use digits.
 pub fn decode_ascii85(text: String) -> Result[Bytes, Error] {
     let trimmed = string.trim_ascii(text)
-    let mut raw = string.as_bytes(trimmed)
-    if list.starts_with(raw, b"<~") {
-        if list.len(raw) < 4 || !list.ends_with(raw, b"~>") {
+    let all = string.as_bytes(trimmed)
+    let mut lo = 0u64
+    let mut hi = list.len(all)
+    if list.starts_with(all, b"<~") {
+        if hi < 4 || !list.ends_with(all, b"~>") {
             return Error(InvalidFrame)
         }
-        raw = list.slice(raw, 2, list.len(raw) - 2)
-    } else if list.ends_with(raw, b"~>") {
+        lo = 2
+        hi -= 2
+    } else if list.ends_with(all, b"~>") {
         return Error(InvalidFrame)
     }
+    let raw = list.slice(all, lo, hi)
     let mut out: Bytes = list.new()
     let mut word = 0u64
     let mut count = 0u64
