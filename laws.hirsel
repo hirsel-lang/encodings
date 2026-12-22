@@ -305,3 +305,65 @@ fn every_base32_and_base85_symbol() -> Result[(), ()] {
     )
     Ok(())
 }
+
+fn times(part: String, n: u64) -> String {
+    let mut out = string.new()
+    string.push_repeat(mut out, part, n)
+    take out
+}
+
+/// Whole blocks encode independently, so a long input repeats its block's published vector.
+@test
+fn long_inputs_repeat_their_block_vectors() -> Result[(), ()] {
+    let n = 20000u64
+    let text = times("MZXW6YTB", n)
+    let data = times("fooba", n)
+    let raw = string.as_bytes(data)
+    assert(base32.encode(raw, base32.Standard, base32.Padded) == text)
+    assert(result.unwrap(base32.decode(text, base32.Standard, base32.Padded)) == raw)
+    // The ZeroMQ RFC 32 vector.
+    let mut frame: Bytes = list.new()
+    for _ in 0u64 .. n {
+        list.append(mut frame, b"\x86\x4f\xd2\x6f\xb5\x59\xf7\x5b")
+    }
+    let hello = times("HelloWorld", n)
+    assert(result.unwrap(base85.encode_z85(frame)) == hello)
+    assert(result.unwrap(base85.decode_z85(hello)) == frame)
+    let man = times("9jqo^", n)
+    let mans = times("Man ", n)
+    assert(base85.encode_ascii85(string.as_bytes(mans), false) == man)
+    assert(result.unwrap(base85.decode_ascii85(man)) == string.as_bytes(mans))
+    Ok(())
+}
+
+/// "2" and k ones spell 58 to the power k, here by repeated multiplication in base 65536.
+@test
+fn base58_long_power() -> Result[(), ()] {
+    let k = 3000u64
+    let mut limbs: List[u64] = [1]
+    for _ in 0u64 .. k {
+        let mut carry = 0u64
+        for i in 0u64 .. list.len(limbs) {
+            carry += limbs[i] * 58
+            limbs[i] = carry & 65535
+            carry >>= 16
+        }
+        if carry != 0 {
+            list.push(mut limbs, carry)
+        }
+    }
+    let mut want: Bytes = list.new()
+    for i in 0u64 .. list.len(limbs) {
+        let limb = limbs[list.len(limbs) - 1 - i]
+        if i != 0 || limb > 255 {
+            list.push(mut want, int.narrow(limb >> 8))
+        }
+        list.push(mut want, int.narrow(limb & 255))
+    }
+    let mut text = string.new()
+    string.push(mut text, "2")
+    string.push(mut text, times("1", k))
+    assert(result.unwrap(base58.decode(text, base58.Bitcoin)) == want)
+    assert(base58.encode(want, base58.Bitcoin) == text)
+    Ok(())
+}

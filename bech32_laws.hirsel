@@ -253,3 +253,105 @@ fn bit_conversion_validates_source_width_and_tail() -> Result[(), ()] {
     assert(result.err(bech32.convert_bits(b"", 0, 5, true)) == Some(bech32.InvalidWidth))
     Ok(())
 }
+
+fn checksum(text: String) -> u32 {
+    let raw = string.as_bytes(text)
+    let mut sum = 0u32
+    for b in list.slice(raw, list.len(raw) - 6, list.len(raw)) {
+        let digit = option.unwrap(list.find_byte(b"qpzry9x8gf2tvdw0s3jn54khce6mua7l", 0, 32, b))
+        sum = sum << 5 | int.narrow(digit)
+    }
+    sum
+}
+
+/// BIP 173 guarantees that any error in at most four characters is detected, in up to 89
+/// characters of data, checksum and human-readable part. The code is linear, so an undetected
+/// error would split into two different errors of at most two characters with equal checksums:
+/// all of those checksums must differ.
+@test
+fn bip0173_detects_every_error_in_four_characters() -> Result[(), ()] {
+    let zero: Bytes = list.filled(82, 0)
+    let base = checksum(result.unwrap(bech32.encode("`", zero, bech32.Bech32)))
+    // The checksum change of each value 1 to 31 at each of the 89 positions.
+    let mut single: List[u32] = list.with_capacity(89 * 31)
+    for at in 0u64 .. 82 {
+        for value in 1u8 .. 32 {
+            let mut words = clone(zero)
+            words[at] = value
+            let text = result.unwrap(bech32.encode("`", words, bech32.Bech32))
+            list.push(mut single, checksum(text) ^ base)
+        }
+    }
+    for at in 0u32 .. 6 {
+        for value in 1u32 .. 32 {
+            list.push(mut single, value << (5 * at))
+        }
+    }
+    // One human-readable character, changing its low five bits. 0x7f is not allowed there.
+    let mut hrp: List[u32] = list.new()
+    for value in 1u8 .. 31 {
+        let name = result.unwrap(string.from_utf8([96 + value]))
+        list.push(mut hrp, checksum(result.unwrap(bech32.encode(name, zero, bech32.Bech32))) ^ base)
+    }
+    list.push(mut hrp, hrp[0] ^ hrp[29])
+    list.append(mut single, hrp)
+    let mut all: List[u32] = list.with_capacity(3766036)
+    list.push(mut all, 0)
+    list.append(mut all, single)
+    for i in 0u64 .. list.len(single) {
+        for j in (i / 31 + 1) * 31 .. list.len(single) {
+            list.push(mut all, single[i] ^ single[j])
+        }
+    }
+    assert(list.len(all) == 3766036)
+    list.sort_ordered(mut all)
+    for i in 1u64 .. list.len(all) {
+        assert(all[i - 1] != all[i])
+    }
+    Ok(())
+}
+
+/// The decoder applies that checksum to every data and checksum character it reads.
+@test
+fn bip0173_decoder_refuses_up_to_four_substitutions() -> Result[(), ()] {
+    let digits = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+    let mut seed = 1u32
+    for kind in [bech32.Bech32, bech32.Bech32m] {
+        for round in 0u64 .. 10000 {
+            let mut words: Bytes = list.with_capacity(82)
+            for _ in 0u64 .. 82 {
+                seed = int.wrapping_add(int.wrapping_mul(seed, 1664525), 1013904223)
+                list.push(mut words, int.narrow(seed >> 27))
+            }
+            let text = result.unwrap(bech32.encode("a", words, kind))
+            let mut raw: Bytes = clone(string.as_bytes(text))
+            for _ in 0u64 .. round % 4 + 1 {
+                seed = int.wrapping_add(int.wrapping_mul(seed, 1664525), 1013904223)
+                raw[2 + int.widen((seed >> 8) % 88)] = digits[int.widen(seed >> 27)]
+            }
+            let changed = raw != string.as_bytes(text)
+            match bech32.decode_bytes(raw, 90) {
+                Ok(got) => assert((got.variant == kind) != changed),
+                Error(e) => assert(changed && e == bech32.BadChecksum),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checksums of 20,000 words from BIP 173's reference algorithm.
+@test
+fn bech32_long_data() -> Result[(), ()] {
+    let mut words: Bytes = list.with_capacity(20000)
+    for i in 0u64 .. 20000 {
+        list.push(mut words, int.narrow((i * 7 + i / 32) % 32))
+    }
+    for (kind, tail) in [(bech32.Bech32, "tg6p6j"), (bech32.Bech32m, "752dls")] {
+        let text = result.unwrap(bech32.encode_limit("lnbc", words, kind, 20011))
+        assert(string.byte_len(text) == 20011 && std.string.ends_with(text, tail))
+        let got = result.unwrap(bech32.decode_limit(text, 20011))
+        assert(got.data == words && got.variant == kind && got.hrp == "lnbc")
+        assert(result.err(bech32.decode_limit(text, 20010)) == Some(bech32.TooLong))
+    }
+    Ok(())
+}

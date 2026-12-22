@@ -99,3 +99,22 @@ fn domain_labels_have_one_prefix_and_a_wire_limit() -> Result[(), ()] {
     assert(result.ok(punycode.encode_domain_label("xn--bcher-kva")) == None)
     Ok(())
 }
+
+/// Suffixes from CPython 3.12's punycode codec, where the deltas outgrow any domain label.
+@test
+fn punycode_long_text() -> Result[(), ()] {
+    let mut text = string.new()
+    string.push_repeat(mut text, "a", 10000)
+    let mut want = clone(text)
+    string.push(mut text, "ü")
+    string.push(mut want, "-3r43h")
+    puny(text, want)
+    let mut wide = string.new()
+    string.push_repeat(mut wide, "世", 3000)
+    string.push(mut wide, "b")
+    let mut wide_want = string.new()
+    string.push(mut wide_want, "b-8o6")
+    string.push_repeat(mut wide_want, "a", 3000)
+    puny(wide, wide_want)
+    Ok(())
+}

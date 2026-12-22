@@ -16,13 +16,17 @@ jobs:
   laws:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@bf44d0a19ff846c0a2dfbd813923d78e57371560
     with:
-      floors: '{".": 21}'
+      floors: '{".": 27}'
       required: |-
         hirsel.ai/encodings@1/laws/ascii85_partial_blocks_frames_and_zeroes
         hirsel.ai/encodings@1/laws/ascii85_rejects_ambiguous_tails_and_overflow
         hirsel.ai/encodings@1/laws/base32_rejects_bad_quantum_lengths_and_nonzero_tail_bits
+        hirsel.ai/encodings@1/laws/base58_long_power
         hirsel.ai/encodings@1/laws/base58check_addresses_and_leading_zeroes
         hirsel.ai/encodings@1/laws/base58check_rejects_changes_to_payload_or_checksum
+        hirsel.ai/encodings@1/laws/bech32_long_data
+        hirsel.ai/encodings@1/laws/bip0173_decoder_refuses_up_to_four_substitutions
+        hirsel.ai/encodings@1/laws/bip0173_detects_every_error_in_four_characters
         hirsel.ai/encodings@1/laws/bip0173_wire_vectors
         hirsel.ai/encodings@1/laws/bip0173_witness_vectors
         hirsel.ai/encodings@1/laws/bip0350_wire_vectors
@@ -34,7 +38,9 @@ jobs:
         hirsel.ai/encodings@1/laws/domain_labels_have_one_prefix_and_a_wire_limit
         hirsel.ai/encodings@1/laws/every_base32_and_base85_symbol
         hirsel.ai/encodings@1/laws/lengths_case_hrp_and_checksum_selection
+        hirsel.ai/encodings@1/laws/long_inputs_repeat_their_block_vectors
         hirsel.ai/encodings@1/laws/punycode_invalid_deltas_digits_and_scalars
+        hirsel.ai/encodings@1/laws/punycode_long_text
         hirsel.ai/encodings@1/laws/rfc3492_section_7_1
         hirsel.ai/encodings@1/laws/rfc4648_section_10
         hirsel.ai/encodings@1/laws/unicode_extremes_mixed_scripts_and_basic_delimiter
