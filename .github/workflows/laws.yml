@@ -16,12 +16,26 @@ jobs:
   laws:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@bf44d0a19ff846c0a2dfbd813923d78e57371560
     with:
-      floors: '{".": 20}'
+      floors: '{".": 21}'
       required: |-
-        hirsel.ai/encodings@1/laws/bitcoin_core_base58
+        hirsel.ai/encodings@1/laws/ascii85_partial_blocks_frames_and_zeroes
+        hirsel.ai/encodings@1/laws/ascii85_rejects_ambiguous_tails_and_overflow
+        hirsel.ai/encodings@1/laws/base32_rejects_bad_quantum_lengths_and_nonzero_tail_bits
+        hirsel.ai/encodings@1/laws/base58check_addresses_and_leading_zeroes
+        hirsel.ai/encodings@1/laws/base58check_rejects_changes_to_payload_or_checksum
         hirsel.ai/encodings@1/laws/bip0173_wire_vectors
         hirsel.ai/encodings@1/laws/bip0173_witness_vectors
         hirsel.ai/encodings@1/laws/bip0350_wire_vectors
         hirsel.ai/encodings@1/laws/bip0350_witness_vectors
+        hirsel.ai/encodings@1/laws/bit_conversion_validates_source_width_and_tail
+        hirsel.ai/encodings@1/laws/bitcoin_core_base58
+        hirsel.ai/encodings@1/laws/crockford_aliases_preserve_padding_rules
+        hirsel.ai/encodings@1/laws/distinct_alphabets_and_excluded_digits
+        hirsel.ai/encodings@1/laws/domain_labels_have_one_prefix_and_a_wire_limit
+        hirsel.ai/encodings@1/laws/every_base32_and_base85_symbol
+        hirsel.ai/encodings@1/laws/lengths_case_hrp_and_checksum_selection
+        hirsel.ai/encodings@1/laws/punycode_invalid_deltas_digits_and_scalars
         hirsel.ai/encodings@1/laws/rfc3492_section_7_1
         hirsel.ai/encodings@1/laws/rfc4648_section_10
+        hirsel.ai/encodings@1/laws/unicode_extremes_mixed_scripts_and_basic_delimiter
+        hirsel.ai/encodings@1/laws/z85_network_order_and_full_word_boundary
