@@ -339,25 +339,49 @@ fn decode_utf8_span(
     Ok(())
 }
 
-fn decode_utf16_unit(
+fn push_utf8_bytes(mut buf: Bytes, cp: u32) {
+    if cp < 0x80 {
+        list.push(mut buf, int.truncate(cp))
+    } else if cp < 0x800 {
+        list.push(mut buf, int.truncate(0xC0 | (cp >> 6)))
+        list.push(mut buf, int.truncate(0x80 | (cp & 0x3F)))
+    } else if cp < 0x10000 {
+        list.push(mut buf, int.truncate(0xE0 | (cp >> 12)))
+        list.push(mut buf, int.truncate(0x80 | ((cp >> 6) & 0x3F)))
+        list.push(mut buf, int.truncate(0x80 | (cp & 0x3F)))
+    } else {
+        list.push(mut buf, int.truncate(0xF0 | (cp >> 18)))
+        list.push(mut buf, int.truncate(0x80 | ((cp >> 12) & 0x3F)))
+        list.push(mut buf, int.truncate(0x80 | ((cp >> 6) & 0x3F)))
+        list.push(mut buf, int.truncate(0x80 | (cp & 0x3F)))
+    }
+}
+
+fn flush_utf8_bytes(mut out: String, buf: Bytes) {
+    if list.len(buf) > 0 {
+        string.push(mut out, option.unwrap(string.view_utf8(buf)))
+    }
+}
+
+fn decode_utf16_unit_bytes(
     mut d: Decoder,
     unit: u16,
     unit_offset: u64,
-    mut out: String,
+    mut buf: Bytes,
 ) -> Result[(), Error] {
     if d.high_surrogate != 0 {
         if unit >= 0xDC00 && unit <= 0xDFFF {
             let hi: u32 = int.widen(d.high_surrogate - 0xD800)
             let lo: u32 = int.widen(unit - 0xDC00)
             let cp: u32 = 0x10000 + ((hi << 10) | lo)
-            string.push_char(mut out, option.unwrap(char.from_u32(cp)))
+            push_utf8_bytes(mut buf, cp)
             d.high_surrogate = 0
             return Ok(())
         }
         return fail(mut d, LoneSurrogate, d.high_offset, 2)
     }
     if unit < 0xD800 || unit > 0xDFFF {
-        string.push_char(mut out, option.unwrap(char.from_u32(int.widen(unit))))
+        push_utf8_bytes(mut buf, int.widen(unit))
         return Ok(())
     }
     if unit <= 0xDBFF {
@@ -378,6 +402,8 @@ fn decode_utf16_span(
     mut out: String,
 ) -> Result[(), Error] {
     let mut i = start
+    let span = end - start
+    let mut buf: Bytes = list.with_capacity(span)
     if d.pending_len == 1 && i < end {
         let b0: u16 = int.widen(d.pending_buf[0])
         let b1: u16 = int.widen(src[i])
@@ -387,21 +413,58 @@ fn decode_utf16_span(
             (b0 << 8) | b1
         }
         d.pending_len = 0
-        decode_utf16_unit(mut d, unit, d.pending_offset, mut out)?
+        if let Error(e) = decode_utf16_unit_bytes(mut d, unit, d.pending_offset, mut buf) {
+            flush_utf8_bytes(mut out, buf)
+            return Error(e)
+        }
         i += 1
     }
 
-    while i + 1 < end {
-        let b0: u16 = int.widen(src[i])
-        let b1: u16 = int.widen(src[i + 1])
-        let unit: u16 = if le {
-            b0 | (b1 << 8)
-        } else {
-            (b0 << 8) | b1
+    if le {
+        while i + 1 < end {
+            let b0 = src[i]
+            let b1 = src[i + 1]
+            if d.high_surrogate == 0 && b1 == 0 && b0 < 0x80 {
+                list.push(mut buf, b0)
+                i += 2
+                continue
+            }
+            let u0: u16 = int.widen(b0)
+            let u1: u16 = int.widen(b1)
+            let unit: u16 = u0 | (u1 << 8)
+            if d.high_surrogate == 0 && (unit < 0xD800 || unit > 0xDFFF) {
+                push_utf8_bytes(mut buf, int.widen(unit))
+            } else if let Error(e) =
+                decode_utf16_unit_bytes(mut d, unit, base_offset + (i - start), mut buf) {
+                flush_utf8_bytes(mut out, buf)
+                return Error(e)
+            }
+            i += 2
         }
-        decode_utf16_unit(mut d, unit, base_offset + (i - start), mut out)?
-        i += 2
+    } else {
+        while i + 1 < end {
+            let b0 = src[i]
+            let b1 = src[i + 1]
+            if d.high_surrogate == 0 && b0 == 0 && b1 < 0x80 {
+                list.push(mut buf, b1)
+                i += 2
+                continue
+            }
+            let u0: u16 = int.widen(b0)
+            let u1: u16 = int.widen(b1)
+            let unit: u16 = (u0 << 8) | u1
+            if d.high_surrogate == 0 && (unit < 0xD800 || unit > 0xDFFF) {
+                push_utf8_bytes(mut buf, int.widen(unit))
+            } else if let Error(e) =
+                decode_utf16_unit_bytes(mut d, unit, base_offset + (i - start), mut buf) {
+                flush_utf8_bytes(mut out, buf)
+                return Error(e)
+            }
+            i += 2
+        }
     }
+
+    flush_utf8_bytes(mut out, buf)
 
     if i < end {
         d.pending_buf[0] = src[i]
@@ -411,11 +474,11 @@ fn decode_utf16_span(
     Ok(())
 }
 
-fn decode_utf32_word(
+fn decode_utf32_word_bytes(
     mut d: Decoder,
     cp: u32,
     unit_offset: u64,
-    mut out: String,
+    mut buf: Bytes,
 ) -> Result[(), Error] {
     if cp >= 0xD800 && cp <= 0xDFFF {
         return fail(mut d, LoneSurrogate, unit_offset, 4)
@@ -423,7 +486,7 @@ fn decode_utf32_word(
     if cp > 0x10FFFF {
         return fail(mut d, InvalidByte, unit_offset, 4)
     }
-    string.push_char(mut out, option.unwrap(char.from_u32(cp)))
+    push_utf8_bytes(mut buf, cp)
     Ok(())
 }
 
@@ -437,6 +500,7 @@ fn decode_utf32_span(
     mut out: String,
 ) -> Result[(), Error] {
     let mut i = start
+    let mut buf: Bytes = list.with_capacity((end - start) / 2 + 4)
     if d.pending_len > 0 {
         while i < end && d.pending_len < 4 {
             let idx: u64 = int.widen(d.pending_len)
@@ -457,22 +521,65 @@ fn decode_utf32_span(
             (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
         }
         d.pending_len = 0
-        decode_utf32_word(mut d, cp, d.pending_offset, mut out)?
+        if let Error(e) = decode_utf32_word_bytes(mut d, cp, d.pending_offset, mut buf) {
+            flush_utf8_bytes(mut out, buf)
+            return Error(e)
+        }
     }
 
-    while i + 3 < end {
-        let b0: u32 = int.widen(src[i])
-        let b1: u32 = int.widen(src[i + 1])
-        let b2: u32 = int.widen(src[i + 2])
-        let b3: u32 = int.widen(src[i + 3])
-        let cp: u32 = if le {
-            b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
-        } else {
-            (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    if le {
+        while i + 3 < end {
+            let b0 = src[i]
+            let b1 = src[i + 1]
+            let b2 = src[i + 2]
+            let b3 = src[i + 3]
+            if b1 == 0 && b2 == 0 && b3 == 0 && b0 < 0x80 {
+                list.push(mut buf, b0)
+                i += 4
+                continue
+            }
+            let u0: u32 = int.widen(b0)
+            let u1: u32 = int.widen(b1)
+            let u2: u32 = int.widen(b2)
+            let u3: u32 = int.widen(b3)
+            let cp: u32 = u0 | (u1 << 8) | (u2 << 16) | (u3 << 24)
+            if cp < 0xD800 || (cp > 0xDFFF && cp <= 0x10FFFF) {
+                push_utf8_bytes(mut buf, cp)
+            } else if let Error(e) =
+                decode_utf32_word_bytes(mut d, cp, base_offset + (i - start), mut buf) {
+                flush_utf8_bytes(mut out, buf)
+                return Error(e)
+            }
+            i += 4
         }
-        decode_utf32_word(mut d, cp, base_offset + (i - start), mut out)?
-        i += 4
+    } else {
+        while i + 3 < end {
+            let b0 = src[i]
+            let b1 = src[i + 1]
+            let b2 = src[i + 2]
+            let b3 = src[i + 3]
+            if b0 == 0 && b1 == 0 && b2 == 0 && b3 < 0x80 {
+                list.push(mut buf, b3)
+                i += 4
+                continue
+            }
+            let u0: u32 = int.widen(b0)
+            let u1: u32 = int.widen(b1)
+            let u2: u32 = int.widen(b2)
+            let u3: u32 = int.widen(b3)
+            let cp: u32 = (u0 << 24) | (u1 << 16) | (u2 << 8) | u3
+            if cp < 0xD800 || (cp > 0xDFFF && cp <= 0x10FFFF) {
+                push_utf8_bytes(mut buf, cp)
+            } else if let Error(e) =
+                decode_utf32_word_bytes(mut d, cp, base_offset + (i - start), mut buf) {
+                flush_utf8_bytes(mut out, buf)
+                return Error(e)
+            }
+            i += 4
+        }
     }
+
+    flush_utf8_bytes(mut out, buf)
 
     if i < end {
         d.pending_offset = base_offset + (i - start)
