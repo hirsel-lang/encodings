@@ -10,10 +10,10 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/encodings",
                 major: 1,
-                root: "sha256:b4e7883f1aa5b79987c05eeca59b80dfd1237d77c0db240f1096fc758a0abe84",
+                root: "sha256:4b60451d3feb89f107b7ef65b9b027f7b0b2d7a84d76aa872a0c71afa7158f8a",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/encodings",
-                    rev: "70100e6fd6c9ad8cd6cb277888f7b5ffa23ed5e0",
+                    rev: "fed6e3d2f28ef070beb0751ae0ce9c467a1df93a",
                 ),
                 authority: [],
             ),
