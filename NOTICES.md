@@ -134,3 +134,15 @@ together with the WHATWG Encoding Standard
 [`index-windows-1252.txt`](https://encoding.spec.whatwg.org/index-windows-1252.txt)
 for reference verification. Unicode data files are used under the Unicode
 License v3 (`https://www.unicode.org/license.txt`).
+
+## CPython
+
+Incremental decoding, BOM handling, surrogate, truncation, and UTF-8
+immediate-error laws in `text_laws.hirsel` adapt test cases from CPython's
+[`Lib/test/test_codecs.py`](https://github.com/python/cpython/blob/667fcdc06b82bf6e776abe9ff3788a3216b389c4/Lib/test/test_codecs.py)
+at commit `667fcdc06b82bf6e776abe9ff3788a3216b389c4`
+(SHA-256 `ebb7bd292e39bc663bad73a0434aaaeb34748a7b2493bee0fe8badcc9bdaa28a`),
+distributed under the Python Software Foundation License Version 2.
+
+Copyright (c) 2001 Python Software Foundation; All Rights Reserved.
+Licensed under the PSF License Agreement for Python (`https://docs.python.org/3/license.html`).

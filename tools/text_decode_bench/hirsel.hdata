@@ -1,0 +1,25 @@
+pkg_v1.Package(
+    name: "local/text_decode_bench",
+    version: "1.0.0",
+    min_hirsel: "0.5.0",
+    charge: ChargeV1,
+    sources: [("main.hirsel", "main")],
+    dependencies: [
+        (
+            "encodings",
+            Published(
+                package: "hirsel.ai/encodings",
+                major: 1,
+                root: "sha256:b4e7883f1aa5b79987c05eeca59b80dfd1237d77c0db240f1096fc758a0abe84",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/encodings",
+                    rev: "70100e6fd6c9ad8cd6cb277888f7b5ffa23ed5e0",
+                ),
+                authority: [],
+            ),
+        ),
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+    ],
+    program: Some(Program(module: Some("main"), grants: Some([Stdout, Stderr, Clock]))),
+    build: Some(Build(root_limit: Some(268435456))),
+)

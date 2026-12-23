@@ -1,0 +1,219 @@
+fn encode_utf16(s: String, le: bool, with_bom: bool) -> Bytes {
+    let mut out: Bytes = list.with_capacity(string.byte_len(s) * 2 + 2)
+    if with_bom {
+        if le {
+            list.append(mut out, b"\xff\xfe")
+        } else {
+            list.append(mut out, b"\xfe\xff")
+        }
+    }
+    let mut at = 0u64
+    while let Some((c, after)) = string.next_scalar(s, at) {
+        let cp = char.to_u32(c)
+        if cp < 0x10000 {
+            let lo: u8 = int.narrow(cp & 0xFF)
+            let hi: u8 = int.narrow((cp >> 8) & 0xFF)
+            if le {
+                list.push(mut out, lo)
+                list.push(mut out, hi)
+            } else {
+                list.push(mut out, hi)
+                list.push(mut out, lo)
+            }
+        } else {
+            let v = cp - 0x10000
+            let h = 0xD800 + (v >> 10)
+            let l = 0xDC00 + (v & 0x3FF)
+            if le {
+                list.push(mut out, int.narrow(h & 0xFF))
+                list.push(mut out, int.narrow((h >> 8) & 0xFF))
+                list.push(mut out, int.narrow(l & 0xFF))
+                list.push(mut out, int.narrow((l >> 8) & 0xFF))
+            } else {
+                list.push(mut out, int.narrow((h >> 8) & 0xFF))
+                list.push(mut out, int.narrow(h & 0xFF))
+                list.push(mut out, int.narrow((l >> 8) & 0xFF))
+                list.push(mut out, int.narrow(l & 0xFF))
+            }
+        }
+        at = after
+    }
+    take out
+}
+
+fn encode_utf32(s: String, le: bool, with_bom: bool) -> Bytes {
+    let mut out: Bytes = list.with_capacity(string.byte_len(s) * 4 + 4)
+    if with_bom {
+        if le {
+            list.append(mut out, b"\xff\xfe\x00\x00")
+        } else {
+            list.append(mut out, b"\x00\x00\xfe\xff")
+        }
+    }
+    let mut at = 0u64
+    while let Some((c, after)) = string.next_scalar(s, at) {
+        let cp = char.to_u32(c)
+        let b0: u8 = int.narrow(cp & 0xFF)
+        let b1: u8 = int.narrow((cp >> 8) & 0xFF)
+        let b2: u8 = int.narrow((cp >> 16) & 0xFF)
+        let b3: u8 = int.narrow((cp >> 24) & 0xFF)
+        if le {
+            list.push(mut out, b0)
+            list.push(mut out, b1)
+            list.push(mut out, b2)
+            list.push(mut out, b3)
+        } else {
+            list.push(mut out, b3)
+            list.push(mut out, b2)
+            list.push(mut out, b1)
+            list.push(mut out, b0)
+        }
+        at = after
+    }
+    take out
+}
+
+fn repeat_bytes(prefix: Bytes, unit: Bytes, count: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(list.len(prefix) + list.len(unit) * count)
+    list.append(mut out, prefix)
+    for _ in 0u64 .. count {
+        list.append(mut out, unit)
+    }
+    take out
+}
+
+fn stream_auto_digest(data: Bytes, step: u64) -> Result[(u64, String), Exit] {
+    let mut d = encodings.text.auto()
+    let mut out = string.with_capacity(list.len(data))
+    let n = list.len(data)
+    let mut i = 0u64
+    while i < n {
+        let end = if i + step < n {
+            i + step
+        } else {
+            n
+        }
+        let mut chunk: Bytes = list.with_capacity(end - i)
+        list.append(mut chunk, list.slice(data, i, end))
+        encodings.text.feed(mut d, chunk, mut out) ?=> |_| Exit(status: 1u8)
+        i = end
+    }
+    encodings.text.finish(mut d, mut out) ?=> |_| Exit(status: 1u8)
+    let raw = string.as_bytes(out)
+    Ok((list.len(raw), std.sha256.hex(raw)))
+}
+
+fn stream_as_digest(
+    data: Bytes,
+    enc: encodings.text.Encoding,
+    step: u64,
+) -> Result[(u64, String), Exit] {
+    let mut d = encodings.text.with_encoding(enc)
+    let mut out = string.with_capacity(list.len(data))
+    let n = list.len(data)
+    let mut i = 0u64
+    while i < n {
+        let end = if i + step < n {
+            i + step
+        } else {
+            n
+        }
+        let mut chunk: Bytes = list.with_capacity(end - i)
+        list.append(mut chunk, list.slice(data, i, end))
+        encodings.text.feed(mut d, chunk, mut out) ?=> |_| Exit(status: 1u8)
+        i = end
+    }
+    encodings.text.finish(mut d, mut out) ?=> |_| Exit(status: 1u8)
+    let raw = string.as_bytes(out)
+    Ok((list.len(raw), std.sha256.hex(raw)))
+}
+
+fn invalid_pos(data: Bytes, enc: encodings.text.Encoding) -> Result[(u64, u64), Exit] {
+    match encodings.text.decode_as(data, enc) {
+        Error(e) => Ok((e.offset, e.len)),
+        Ok(_) => Error(Exit(status: 2u8)),
+    }
+}
+
+pub fn main(out: Stdout, err: Stderr, clock: Clock) -> Result[(), Exit] waits {
+    let line_uni = "SKU-0042\tCaf\u{00e9}\t\u{20ac}12.40\t\u{65e5}\u{672c}\u{8a9e}\t\u{1d11e}\n"
+    let utf8_unit = string.as_bytes(line_uni)
+    let u16le_unit = encode_utf16(line_uni, true, false)
+    let u16be_unit = encode_utf16(line_uni, false, false)
+    let u32le_unit = encode_utf32(line_uni, true, false)
+    let u32be_unit = encode_utf32(line_uni, false, false)
+    let cp1252_unit = b"SKU-0042\tCaf\xe9\t\x8012.40\tpart-a\n"
+    let latin1_unit = b"SKU-0042\tCaf\xe9\t\xa312.40\tpart-a\n"
+
+    let reps = 20000u64
+    let utf8_tiny = repeat_bytes(b"\xef\xbb\xbf", utf8_unit, 2)
+    let utf8_big = repeat_bytes(b"\xef\xbb\xbf", utf8_unit, reps)
+    let u16le_big = repeat_bytes(b"\xff\xfe", u16le_unit, reps)
+    let u16be_big = repeat_bytes(b"\xfe\xff", u16be_unit, reps)
+    let u32le_big = repeat_bytes(b"\xff\xfe\x00\x00", u32le_unit, reps)
+    let u32be_big = repeat_bytes(b"\x00\x00\xfe\xff", u32be_unit, reps)
+    let cp1252_big = repeat_bytes(b"", cp1252_unit, reps)
+    let latin1_big = repeat_bytes(b"", latin1_unit, reps)
+
+    let start = core.host.mono_ns(clock)
+    let (tiny_len, tiny_hash) = stream_auto_digest(utf8_tiny, 7)?
+    let first_ns = core.host.mono_ns(clock) - start
+
+    let (u8_w_len, u8_w_hash) = stream_auto_digest(utf8_big, list.len(utf8_big))?
+    let (u8_c_len, u8_c_hash) = stream_auto_digest(utf8_big, 4096)?
+    let (u16le_len, u16le_hash) = stream_auto_digest(u16le_big, 4097)?
+    let (u16be_len, u16be_hash) = stream_auto_digest(u16be_big, 4097)?
+    let (u32le_len, u32le_hash) = stream_auto_digest(u32le_big, 4099)?
+    let (u32be_len, u32be_hash) = stream_auto_digest(u32be_big, 4099)?
+    let (cp_len, cp_hash) = stream_as_digest(cp1252_big, encodings.text.Windows1252, 4096)?
+    let (l1_len, l1_hash) = stream_as_digest(latin1_big, encodings.text.Latin1, 4096)?
+
+    let (e_u8_off, e_u8_len) = invalid_pos(b"ok\xe2\x82X", encodings.text.Utf8)?
+    let (e_u16le_off, e_u16le_len) = invalid_pos(b"A\x00\x00\xd8B\x00", encodings.text.Utf16Le)?
+    let (e_u16be_off, e_u16be_len) = invalid_pos(b"\x00A\xdc\x00", encodings.text.Utf16Be)?
+    let (
+        e_u32le_off,
+        e_u32le_len,
+    ) = invalid_pos(b"A\x00\x00\x00\x00\x00\x11\x00", encodings.text.Utf32Le)?
+    let (
+        e_u32be_off,
+        e_u32be_len,
+    ) = invalid_pos(b"\x00\x00\x00A\x00\x00\xd8\x00", encodings.text.Utf32Be)?
+    let (e_cp_off, e_cp_len) = invalid_pos(b"item=\x81;", encodings.text.Windows1252)?
+
+    let visited = list.len(utf8_tiny)
+        + list.len(utf8_big) * 2
+        + list.len(u16le_big)
+        + list.len(u16be_big)
+        + list.len(u32le_big)
+        + list.len(u32be_big)
+        + list.len(cp1252_big)
+        + list.len(latin1_big)
+        + 5
+        + 6
+        + 4
+        + 8
+        + 8
+        + 7
+
+    let mut report = string.new()
+    string.push(mut report, "utf8-tiny \(tiny_len) \(tiny_hash)\n")
+    string.push(mut report, "utf8-whole \(u8_w_len) \(u8_w_hash)\n")
+    string.push(mut report, "utf8-4096 \(u8_c_len) \(u8_c_hash)\n")
+    string.push(mut report, "utf16le-4097 \(u16le_len) \(u16le_hash)\n")
+    string.push(mut report, "utf16be-4097 \(u16be_len) \(u16be_hash)\n")
+    string.push(mut report, "utf32le-4099 \(u32le_len) \(u32le_hash)\n")
+    string.push(mut report, "utf32be-4099 \(u32be_len) \(u32be_hash)\n")
+    string.push(mut report, "cp1252-4096 \(cp_len) \(cp_hash)\n")
+    string.push(mut report, "latin1-4096 \(l1_len) \(l1_hash)\n")
+    string.push(
+        mut report, "invalid utf8=\(e_u8_off):\(e_u8_len) utf16le=\(e_u16le_off):\(e_u16le_len) utf16be=\(e_u16be_off):\(e_u16be_len) utf32le=\(e_u32le_off):\(e_u32le_len) utf32be=\(e_u32be_off):\(e_u32be_len) cp1252=\(e_cp_off):\(e_cp_len)\n",
+    )
+    let returned = list.len(string.as_bytes(report))
+    stdout.write(out, report) ?=> |_| Exit(status: 3u8)
+    stderr.write(
+        err, "hirsel-perf {\"helpers\":[],\"cache_hit\":false,\"prior_ops\":0,\"visited_bytes\":\(visited),\"returned_bytes\":\(returned),\"first_ns\":\(first_ns)}\n",
+    )
+        ?=> |_| Exit(status: 3u8)
+    Ok(())
+}

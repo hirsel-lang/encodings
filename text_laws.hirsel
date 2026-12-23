@@ -533,3 +533,330 @@ fn text_decoder_refuses_calls_after_finish_or_error() -> Result[(), ()] {
     )
     Ok(())
 }
+
+fn check_byte_by_byte_auto(data: Bytes, steps: List[String]) {
+    assert(list.len(data) == list.len(steps))
+    let mut d = text.auto()
+    let mut out = string.new()
+    for i in 0u64 .. list.len(data) {
+        let mut one: Bytes = list.with_capacity(1)
+        list.push(mut one, data[i])
+        assert(text.feed(mut d, one, mut out) == Ok(()))
+        assert(out == steps[i])
+    }
+    assert(text.finish(mut d, mut out) == Ok(()))
+    assert(out == steps[list.len(steps) - 1])
+}
+
+fn check_byte_by_byte_as(data: Bytes, enc: text.Encoding, steps: List[String]) {
+    assert(list.len(data) == list.len(steps))
+    let mut d = text.with_encoding(enc)
+    let mut out = string.new()
+    for i in 0u64 .. list.len(data) {
+        let mut one: Bytes = list.with_capacity(1)
+        list.push(mut one, data[i])
+        assert(text.feed(mut d, one, mut out) == Ok(()))
+        assert(out == steps[i])
+    }
+    assert(text.finish(mut d, mut out) == Ok(()))
+    assert(out == steps[list.len(steps) - 1])
+}
+
+@test
+fn text_cpython_incremental_partial_and_double_bom() -> Result[(), ()] {
+    // CPython test_codecs.py: UTF8Test.test_partial
+    check_byte_by_byte_as(
+        b"\x00\xc3\xbf\xdf\xbf\xe0\xa0\x80\xef\xbf\xbf\xf0\x90\x80\x80",
+        text.Utf8,
+        [
+            "\u{0000}",
+            "\u{0000}",
+            "\u{0000}\u{00ff}",
+            "\u{0000}\u{00ff}",
+            "\u{0000}\u{00ff}\u{07ff}",
+            "\u{0000}\u{00ff}\u{07ff}",
+            "\u{0000}\u{00ff}\u{07ff}",
+            "\u{0000}\u{00ff}\u{07ff}\u{0800}",
+            "\u{0000}\u{00ff}\u{07ff}\u{0800}",
+            "\u{0000}\u{00ff}\u{07ff}\u{0800}",
+            "\u{0000}\u{00ff}\u{07ff}\u{0800}\u{ffff}",
+            "\u{0000}\u{00ff}\u{07ff}\u{0800}\u{ffff}",
+            "\u{0000}\u{00ff}\u{07ff}\u{0800}\u{ffff}",
+            "\u{0000}\u{00ff}\u{07ff}\u{0800}\u{ffff}",
+            "\u{0000}\u{00ff}\u{07ff}\u{0800}\u{ffff}\u{10000}",
+        ],
+    )
+
+    // CPython test_codecs.py: UTF8SigTest.test_partial (first BOM stripped, second emitted)
+    check_byte_by_byte_auto(
+        b"\xef\xbb\xbf\xef\xbb\xbf\x00\xc3\xbf\xdf\xbf\xe0\xa0\x80\xef\xbf\xbf\xf0\x90\x80\x80",
+        [
+            "",
+            "",
+            "",
+            "",
+            "",
+            "\u{feff}",
+            "\u{feff}\u{0000}",
+            "\u{feff}\u{0000}",
+            "\u{feff}\u{0000}\u{00ff}",
+            "\u{feff}\u{0000}\u{00ff}",
+            "\u{feff}\u{0000}\u{00ff}\u{07ff}",
+            "\u{feff}\u{0000}\u{00ff}\u{07ff}",
+            "\u{feff}\u{0000}\u{00ff}\u{07ff}",
+            "\u{feff}\u{0000}\u{00ff}\u{07ff}\u{0800}",
+            "\u{feff}\u{0000}\u{00ff}\u{07ff}\u{0800}",
+            "\u{feff}\u{0000}\u{00ff}\u{07ff}\u{0800}",
+            "\u{feff}\u{0000}\u{00ff}\u{07ff}\u{0800}\u{ffff}",
+            "\u{feff}\u{0000}\u{00ff}\u{07ff}\u{0800}\u{ffff}",
+            "\u{feff}\u{0000}\u{00ff}\u{07ff}\u{0800}\u{ffff}",
+            "\u{feff}\u{0000}\u{00ff}\u{07ff}\u{0800}\u{ffff}",
+            "\u{feff}\u{0000}\u{00ff}\u{07ff}\u{0800}\u{ffff}\u{10000}",
+        ],
+    )
+
+    // CPython test_codecs.py: UTF16LETest/UTF16BETest.test_partial
+    let u16_sample = "\u{0000}\u{00ff}\u{0100}\u{ffff}\u{10000}"
+    let u16_steps: List[
+        String,
+    ] = [
+        "",
+        "\u{0000}",
+        "\u{0000}",
+        "\u{0000}\u{00ff}",
+        "\u{0000}\u{00ff}",
+        "\u{0000}\u{00ff}\u{0100}",
+        "\u{0000}\u{00ff}\u{0100}",
+        "\u{0000}\u{00ff}\u{0100}\u{ffff}",
+        "\u{0000}\u{00ff}\u{0100}\u{ffff}",
+        "\u{0000}\u{00ff}\u{0100}\u{ffff}",
+        "\u{0000}\u{00ff}\u{0100}\u{ffff}",
+        "\u{0000}\u{00ff}\u{0100}\u{ffff}\u{10000}",
+    ]
+    check_byte_by_byte_as(encode_utf16(u16_sample, true, false), text.Utf16Le, u16_steps)
+    check_byte_by_byte_as(encode_utf16(u16_sample, false, false), text.Utf16Be, u16_steps)
+
+    // CPython test_codecs.py: UTF32LETest/UTF32BETest.test_partial
+    let u32_steps: List[
+        String,
+    ] = [
+        "",
+        "",
+        "",
+        "\u{0000}",
+        "\u{0000}",
+        "\u{0000}",
+        "\u{0000}",
+        "\u{0000}\u{00ff}",
+        "\u{0000}\u{00ff}",
+        "\u{0000}\u{00ff}",
+        "\u{0000}\u{00ff}",
+        "\u{0000}\u{00ff}\u{0100}",
+        "\u{0000}\u{00ff}\u{0100}",
+        "\u{0000}\u{00ff}\u{0100}",
+        "\u{0000}\u{00ff}\u{0100}",
+        "\u{0000}\u{00ff}\u{0100}\u{ffff}",
+        "\u{0000}\u{00ff}\u{0100}\u{ffff}",
+        "\u{0000}\u{00ff}\u{0100}\u{ffff}",
+        "\u{0000}\u{00ff}\u{0100}\u{ffff}",
+        "\u{0000}\u{00ff}\u{0100}\u{ffff}\u{10000}",
+    ]
+    check_byte_by_byte_as(encode_utf32(u16_sample, true, false), text.Utf32Le, u32_steps)
+    check_byte_by_byte_as(encode_utf32(u16_sample, false, false), text.Utf32Be, u32_steps)
+
+    // UTF-32 auto byte-by-byte (4 BOM bytes then 20 payload bytes)
+    let mut u32_auto_steps: List[String] = ["", "", "", ""]
+    for s in u32_steps {
+        list.push(mut u32_auto_steps, string.from(s))
+    }
+    check_byte_by_byte_auto(encode_utf32(u16_sample, true, true), u32_auto_steps)
+    check_byte_by_byte_auto(encode_utf32(u16_sample, false, true), u32_auto_steps)
+
+    // Double BOM in UTF-16 and UTF-32: auto() strips only the first BOM.
+    assert_auto_all_splits(
+        b"\xff\xfe\xff\xfeA\x00",
+        Ok(text.Decoded(text: "\u{feff}A", encoding: text.Utf16Le, bom_len: 2)),
+    )
+    assert_auto_all_splits(
+        b"\xfe\xff\xfe\xff\x00A",
+        Ok(text.Decoded(text: "\u{feff}A", encoding: text.Utf16Be, bom_len: 2)),
+    )
+    assert_auto_all_splits(
+        b"\xff\xfe\x00\x00\xff\xfe\x00\x00A\x00\x00\x00",
+        Ok(text.Decoded(text: "\u{feff}A", encoding: text.Utf32Le, bom_len: 4)),
+    )
+    assert_auto_all_splits(
+        b"\x00\x00\xfe\xff\x00\x00\xfe\xff\x00\x00\x00A",
+        Ok(text.Decoded(text: "\u{feff}A", encoding: text.Utf32Be, bom_len: 4)),
+    )
+
+    // CPython UTF16LETest/UTF16BETest.test_nonbmp and UTF32LETest/UTF32BETest.test_simple
+    assert_as_all_splits(b"\x00\xd8\x03\xde", text.Utf16Le, Ok("\u{10203}"))
+    assert_as_all_splits(b"\xd8\x00\xde\x03", text.Utf16Be, Ok("\u{10203}"))
+    assert_as_all_splits(b"\x03\x02\x01\x00", text.Utf32Le, Ok("\u{10203}"))
+    assert_as_all_splits(b"\x00\x01\x02\x03", text.Utf32Be, Ok("\u{10203}"))
+
+    // CPython UTF8SigTest.test_stream_bom & test_stream_bare across chunk sizes
+    let stream_text = "ABC\u{00a1}\u{2200}XYZ"
+    let stream_bare = b"ABC\xc2\xa1\xe2\x88\x80XYZ"
+    let stream_bom = concat_bytes(b"\xef\xbb\xbf", stream_bare)
+    for step in [1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64, 64u64, 128u64] {
+        assert(
+            stream_auto(stream_bom, step)
+                == Ok(text.Decoded(
+                    text: string.from(stream_text),
+                    encoding: text.Utf8,
+                    bom_len: 3,
+                )),
+        )
+        assert(
+            stream_auto(stream_bare, step)
+                == Ok(text.Decoded(
+                    text: string.from(stream_text),
+                    encoding: text.Utf8,
+                    bom_len: 0,
+                )),
+        )
+    }
+
+    // CPython UTF32Test/UTF32LETest/UTF32BETest.test_issue8941: 1024 consecutive U+10000
+    let mut u32le_1024: Bytes = list.with_capacity(4096)
+    let mut u32be_1024: Bytes = list.with_capacity(4096)
+    let mut want_1024 = string.with_capacity(4096)
+    for _ in 0u64 .. 1024 {
+        list.append(mut u32le_1024, b"\x00\x00\x01\x00")
+        list.append(mut u32be_1024, b"\x00\x01\x00\x00")
+        string.push(mut want_1024, "\u{10000}")
+    }
+    assert(text.decode_as(u32le_1024, text.Utf32Le) == Ok(string.from(want_1024)))
+    assert(text.decode_as(u32be_1024, text.Utf32Be) == Ok(string.from(want_1024)))
+    assert(
+        text.decode(concat_bytes(b"\xff\xfe\x00\x00", u32le_1024))
+            == Ok(text.Decoded(text: string.from(want_1024), encoding: text.Utf32Le, bom_len: 4)),
+    )
+    assert(
+        text.decode(concat_bytes(b"\x00\x00\xfe\xff", u32be_1024))
+            == Ok(text.Decoded(text: string.from(want_1024), encoding: text.Utf32Be, bom_len: 4)),
+    )
+    Ok(())
+}
+
+@test
+fn text_cpython_incremental_errors_and_bad_bom() -> Result[(), ()] {
+    // CPython UTF8Test.test_incremental_errors (issue #24214): feed() must fail before finish().
+    let mut cases: List[
+        Bytes,
+    ] = [
+        b"\x80",
+        b"\xbf",
+        b"\xc0",
+        b"\xc1",
+        b"\xf5",
+        b"\xf6",
+        b"\xff",
+        b"\xe0\x80",
+        b"\xe0\x9f",
+        b"\xed\xa0\x80",
+        b"\xed\xbf\xbf",
+        b"\xf0\x80",
+        b"\xf0\x8f",
+        b"\xf4\x90",
+    ]
+    let prefixes: List[
+        Bytes,
+    ] = [
+        b"\xc2",
+        b"\xdf",
+        b"\xe0",
+        b"\xe0\xa0",
+        b"\xef",
+        b"\xef\xbf",
+        b"\xf0",
+        b"\xf0\x90",
+        b"\xf0\x90\x80",
+        b"\xf4",
+        b"\xf4\x8f",
+        b"\xf4\x8f\xbf",
+    ]
+    for p in prefixes {
+        list.push(mut cases, concat_bytes(p, b"\x7f"))
+        list.push(mut cases, concat_bytes(p, b"\xc0"))
+    }
+    for bad in cases {
+        let mut d = text.with_encoding(text.Utf8)
+        let mut out = string.new()
+        let r = text.feed(mut d, bad, mut out)
+        assert(result.is_err(r))
+    }
+
+    // CPython UTF16LETest.test_errors & UTF16BETest.test_errors (strict mode)
+    assert_as_all_splits(
+        b"\xff",
+        text.Utf16Le,
+        Error(text.Error(kind: text.Truncated, offset: 0, len: 1)),
+    )
+    assert_as_all_splits(
+        b"A\x00B\x00C\x00D\x00Z",
+        text.Utf16Le,
+        Error(text.Error(kind: text.Truncated, offset: 8, len: 1)),
+    )
+    assert_as_all_splits(
+        b"\x00\xd8",
+        text.Utf16Le,
+        Error(text.Error(kind: text.Truncated, offset: 0, len: 2)),
+    )
+    assert_as_all_splits(
+        b"\x00\xd8A",
+        text.Utf16Le,
+        Error(text.Error(kind: text.Truncated, offset: 0, len: 3)),
+    )
+    assert_as_all_splits(
+        b"\x00\xd8A\x00",
+        text.Utf16Le,
+        Error(text.Error(kind: text.LoneSurrogate, offset: 0, len: 2)),
+    )
+    assert_as_all_splits(
+        b"\x00\xdcA\x00",
+        text.Utf16Le,
+        Error(text.Error(kind: text.LoneSurrogate, offset: 0, len: 2)),
+    )
+    assert_as_all_splits(
+        b"\xff",
+        text.Utf16Be,
+        Error(text.Error(kind: text.Truncated, offset: 0, len: 1)),
+    )
+    assert_as_all_splits(
+        b"\x00A\x00B\x00C\x00DZ",
+        text.Utf16Be,
+        Error(text.Error(kind: text.Truncated, offset: 8, len: 1)),
+    )
+    assert_as_all_splits(
+        b"\xd8\x00",
+        text.Utf16Be,
+        Error(text.Error(kind: text.Truncated, offset: 0, len: 2)),
+    )
+    assert_as_all_splits(
+        b"\xd8\x00\xdc",
+        text.Utf16Be,
+        Error(text.Error(kind: text.Truncated, offset: 0, len: 3)),
+    )
+    assert_as_all_splits(
+        b"\xd8\x00\x00A",
+        text.Utf16Be,
+        Error(text.Error(kind: text.LoneSurrogate, offset: 0, len: 2)),
+    )
+    assert_as_all_splits(
+        b"\xdc\x00\x00A",
+        text.Utf16Be,
+        Error(text.Error(kind: text.LoneSurrogate, offset: 0, len: 2)),
+    )
+
+    // CPython UTF16Test.test_badbom & UTF32Test.test_badbom
+    for bad_bom in [b"\xff\xff", b"\xff\xff\xff\xff", b"\xff\xff\xff\xff\xff\xff\xff\xff"] {
+        assert_auto_all_splits(
+            bad_bom,
+            Error(text.Error(kind: text.InvalidByte, offset: 0, len: 1)),
+        )
+    }
+    Ok(())
+}
