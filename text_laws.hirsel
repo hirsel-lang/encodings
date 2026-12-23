@@ -1,0 +1,535 @@
+fn concat_bytes(a: Bytes, b: Bytes) -> Bytes {
+    let mut out: Bytes = list.with_capacity(list.len(a) + list.len(b))
+    list.append(mut out, a)
+    list.append(mut out, b)
+    take out
+}
+
+fn stream_auto(data: Bytes, step: u64) -> Result[text.Decoded, text.Error] {
+    let mut d = text.auto()
+    let mut out = string.new()
+    let n = list.len(data)
+    let mut i = 0u64
+    while i < n {
+        let end = if i + step < n {
+            i + step
+        } else {
+            n
+        }
+        let mut chunk: Bytes = list.with_capacity(end - i)
+        list.append(mut chunk, list.slice(data, i, end))
+        text.feed(mut d, chunk, mut out)?
+        i = end
+    }
+    text.finish(mut d, mut out)?
+    let enc = option.unwrap(text.encoding(d))
+    assert(text.bytes_consumed(d) == n)
+    Ok(text.Decoded(text: take out, encoding: enc, bom_len: text.bom_len(d)))
+}
+
+fn stream_as(data: Bytes, enc: text.Encoding, step: u64) -> Result[String, text.Error] {
+    let mut d = text.with_encoding(enc)
+    let mut out = string.new()
+    let n = list.len(data)
+    let mut i = 0u64
+    while i < n {
+        let end = if i + step < n {
+            i + step
+        } else {
+            n
+        }
+        let mut chunk: Bytes = list.with_capacity(end - i)
+        list.append(mut chunk, list.slice(data, i, end))
+        text.feed(mut d, chunk, mut out)?
+        i = end
+    }
+    text.finish(mut d, mut out)?
+    assert(text.encoding(d) == Some(enc))
+    assert(text.bom_len(d) == 0)
+    assert(text.bytes_consumed(d) == n)
+    Ok(take out)
+}
+
+fn assert_auto_all_splits(data: Bytes, expected: Result[text.Decoded, text.Error]) {
+    assert(text.decode(data) == expected)
+    for step in [1u64, 2u64, 3u64, 4u64, 5u64] {
+        assert(stream_auto(data, step) == expected)
+    }
+}
+
+fn assert_as_all_splits(data: Bytes, enc: text.Encoding, expected: Result[String, text.Error]) {
+    assert(text.decode_as(data, enc) == expected)
+    for step in [1u64, 2u64, 3u64, 4u64, 5u64] {
+        assert(stream_as(data, enc, step) == expected)
+    }
+}
+
+fn encode_utf16(s: String, le: bool, with_bom: bool) -> Bytes {
+    let mut out: Bytes = list.new()
+    if with_bom {
+        if le {
+            list.append(mut out, b"\xff\xfe")
+        } else {
+            list.append(mut out, b"\xfe\xff")
+        }
+    }
+    let mut at = 0u64
+    while let Some((c, after)) = string.next_scalar(s, at) {
+        let cp = char.to_u32(c)
+        if cp < 0x10000 {
+            let lo: u8 = int.narrow(cp & 0xFF)
+            let hi: u8 = int.narrow((cp >> 8) & 0xFF)
+            if le {
+                list.push(mut out, lo)
+                list.push(mut out, hi)
+            } else {
+                list.push(mut out, hi)
+                list.push(mut out, lo)
+            }
+        } else {
+            let v = cp - 0x10000
+            let h = 0xD800 + (v >> 10)
+            let l = 0xDC00 + (v & 0x3FF)
+            if le {
+                list.push(mut out, int.narrow(h & 0xFF))
+                list.push(mut out, int.narrow((h >> 8) & 0xFF))
+                list.push(mut out, int.narrow(l & 0xFF))
+                list.push(mut out, int.narrow((l >> 8) & 0xFF))
+            } else {
+                list.push(mut out, int.narrow((h >> 8) & 0xFF))
+                list.push(mut out, int.narrow(h & 0xFF))
+                list.push(mut out, int.narrow((l >> 8) & 0xFF))
+                list.push(mut out, int.narrow(l & 0xFF))
+            }
+        }
+        at = after
+    }
+    take out
+}
+
+fn encode_utf32(s: String, le: bool, with_bom: bool) -> Bytes {
+    let mut out: Bytes = list.new()
+    if with_bom {
+        if le {
+            list.append(mut out, b"\xff\xfe\x00\x00")
+        } else {
+            list.append(mut out, b"\x00\x00\xfe\xff")
+        }
+    }
+    let mut at = 0u64
+    while let Some((c, after)) = string.next_scalar(s, at) {
+        let cp = char.to_u32(c)
+        let b0: u8 = int.narrow(cp & 0xFF)
+        let b1: u8 = int.narrow((cp >> 8) & 0xFF)
+        let b2: u8 = int.narrow((cp >> 16) & 0xFF)
+        let b3: u8 = int.narrow((cp >> 24) & 0xFF)
+        if le {
+            list.push(mut out, b0)
+            list.push(mut out, b1)
+            list.push(mut out, b2)
+            list.push(mut out, b3)
+        } else {
+            list.push(mut out, b3)
+            list.push(mut out, b2)
+            list.push(mut out, b1)
+            list.push(mut out, b0)
+        }
+        at = after
+    }
+    take out
+}
+
+@test
+fn text_bom_longest_first_and_overlapping_prefixes() -> Result[(), ()] {
+    assert(text.detect_bom(b"\xff\xfe\x00\x00") == Some((text.Utf32Le, 4)))
+    assert(text.detect_bom(b"\x00\x00\xfe\xff") == Some((text.Utf32Be, 4)))
+    assert(text.detect_bom(b"\xef\xbb\xbf") == Some((text.Utf8, 3)))
+    assert(text.detect_bom(b"\xff\xfe") == Some((text.Utf16Le, 2)))
+    assert(text.detect_bom(b"\xff\xfe\x00\x41") == Some((text.Utf16Le, 2)))
+    assert(text.detect_bom(b"\xfe\xff") == Some((text.Utf16Be, 2)))
+    assert(text.detect_bom(b"\xef\xbb") == None)
+    assert(text.detect_bom(b"") == None)
+
+    assert_auto_all_splits(b"", Ok(text.Decoded(text: "", encoding: text.Utf8, bom_len: 0)))
+    assert_auto_all_splits(
+        b"\xff\xfe\x00\x00",
+        Ok(text.Decoded(text: "", encoding: text.Utf32Le, bom_len: 4)),
+    )
+    assert_auto_all_splits(
+        b"\xff\xfe\x00\x00A\x00\x00\x00",
+        Ok(text.Decoded(text: "A", encoding: text.Utf32Le, bom_len: 4)),
+    )
+    assert_auto_all_splits(
+        b"\x00\x00\xfe\xff\x00\x00\x00A",
+        Ok(text.Decoded(text: "A", encoding: text.Utf32Be, bom_len: 4)),
+    )
+    assert_auto_all_splits(
+        b"\xff\xfe",
+        Ok(text.Decoded(text: "", encoding: text.Utf16Le, bom_len: 2)),
+    )
+    assert_auto_all_splits(
+        b"\xff\xfe\x00",
+        Error(text.Error(kind: text.Truncated, offset: 2, len: 1)),
+    )
+    assert_auto_all_splits(
+        b"\xff\xfe\x00\x41",
+        Ok(text.Decoded(text: "\u{4100}", encoding: text.Utf16Le, bom_len: 2)),
+    )
+    assert_auto_all_splits(
+        b"\xff\xfeA\x00",
+        Ok(text.Decoded(text: "A", encoding: text.Utf16Le, bom_len: 2)),
+    )
+    assert_auto_all_splits(
+        b"\xfe\xff\x00A",
+        Ok(text.Decoded(text: "A", encoding: text.Utf16Be, bom_len: 2)),
+    )
+    assert_auto_all_splits(
+        b"\xef\xbb\xbfA",
+        Ok(text.Decoded(text: "A", encoding: text.Utf8, bom_len: 3)),
+    )
+    // Near-BOM prefixes fall back to UTF-8 at offset 0.
+    assert_auto_all_splits(
+        b"\xef\xbb\x80",
+        Ok(text.Decoded(text: "\u{fec0}", encoding: text.Utf8, bom_len: 0)),
+    )
+    assert_auto_all_splits(b"\xef\xbb", Error(text.Error(kind: text.Truncated, offset: 0, len: 2)))
+    assert_auto_all_splits(
+        b"\x00\x00",
+        Ok(text.Decoded(text: "\u{0000}\u{0000}", encoding: text.Utf8, bom_len: 0)),
+    )
+    assert_auto_all_splits(
+        b"\x00A",
+        Ok(text.Decoded(text: "\u{0000}A", encoding: text.Utf8, bom_len: 0)),
+    )
+    assert_auto_all_splits(
+        b"\x00\x00\xfe\x00",
+        Error(text.Error(kind: text.InvalidByte, offset: 2, len: 1)),
+    )
+    assert_auto_all_splits(
+        b"\x00\x00\xfe",
+        Error(text.Error(kind: text.InvalidByte, offset: 2, len: 1)),
+    )
+    assert_auto_all_splits(
+        b"\xfe\x00",
+        Error(text.Error(kind: text.InvalidByte, offset: 0, len: 1)),
+    )
+    assert_auto_all_splits(
+        b"\xff\x00",
+        Error(text.Error(kind: text.InvalidByte, offset: 0, len: 1)),
+    )
+    assert_auto_all_splits(b"\xff", Error(text.Error(kind: text.InvalidByte, offset: 0, len: 1)))
+    Ok(())
+}
+
+@test
+fn text_streaming_chunk_independence_all_encodings() -> Result[(), ()] {
+    let sample = "SKU-01\tCaf\u{00e9}\t\u{20ac}12.40\t\u{65e5}\u{672c}\u{8a9e}\t\u{1d11e}\u{1f600}"
+    let utf8_raw = concat_bytes(b"", string.as_bytes(sample))
+    let utf8_bom = concat_bytes(b"\xef\xbb\xbf", utf8_raw)
+    let u16le_bom = encode_utf16(sample, true, true)
+    let u16be_bom = encode_utf16(sample, false, true)
+    let u32le_bom = encode_utf32(sample, true, true)
+    let u32be_bom = encode_utf32(sample, false, true)
+
+    assert_auto_all_splits(
+        utf8_raw,
+        Ok(text.Decoded(text: string.from(sample), encoding: text.Utf8, bom_len: 0)),
+    )
+    assert_auto_all_splits(
+        utf8_bom,
+        Ok(text.Decoded(text: string.from(sample), encoding: text.Utf8, bom_len: 3)),
+    )
+    assert_auto_all_splits(
+        u16le_bom,
+        Ok(text.Decoded(text: string.from(sample), encoding: text.Utf16Le, bom_len: 2)),
+    )
+    assert_auto_all_splits(
+        u16be_bom,
+        Ok(text.Decoded(text: string.from(sample), encoding: text.Utf16Be, bom_len: 2)),
+    )
+    assert_auto_all_splits(
+        u32le_bom,
+        Ok(text.Decoded(text: string.from(sample), encoding: text.Utf32Le, bom_len: 4)),
+    )
+    assert_auto_all_splits(
+        u32be_bom,
+        Ok(text.Decoded(text: string.from(sample), encoding: text.Utf32Be, bom_len: 4)),
+    )
+
+    assert_as_all_splits(encode_utf16(sample, true, false), text.Utf16Le, Ok(string.from(sample)))
+    assert_as_all_splits(encode_utf16(sample, false, false), text.Utf16Be, Ok(string.from(sample)))
+    assert_as_all_splits(encode_utf32(sample, true, false), text.Utf32Le, Ok(string.from(sample)))
+    assert_as_all_splits(encode_utf32(sample, false, false), text.Utf32Be, Ok(string.from(sample)))
+
+    // Explicit encoding preserves U+FEFF rather than stripping a BOM.
+    assert_as_all_splits(b"\xef\xbb\xbfA", text.Utf8, Ok("\u{feff}A"))
+    assert_as_all_splits(b"\xff\xfeA\x00", text.Utf16Le, Ok("\u{feff}A"))
+    assert_as_all_splits(b"\xfe\xff\x00A", text.Utf16Be, Ok("\u{feff}A"))
+    assert_as_all_splits(b"\xff\xfe\x00\x00A\x00\x00\x00", text.Utf32Le, Ok("\u{feff}A"))
+    assert_as_all_splits(b"\x00\x00\xfe\xff\x00\x00\x00A", text.Utf32Be, Ok("\u{feff}A"))
+    Ok(())
+}
+
+@test
+fn text_utf8_exact_error_positions_and_surrogates() -> Result[(), ()] {
+    // Valid UTF-8 scalar range boundaries from Unicode Table 3-7.
+    let boundaries =
+        b"\x00\x7f\xc2\x80\xdf\xbf\xe0\xa0\x80\xed\x9f\xbf\xee\x80\x80\xef\xbf\xbf\xf0\x90\x80\x80\xf4\x8f\xbf\xbf"
+    assert_as_all_splits(
+        boundaries,
+        text.Utf8,
+        Ok("\u{0000}\u{007f}\u{0080}\u{07ff}\u{0800}\u{d7ff}\u{e000}\u{ffff}\u{10000}\u{10ffff}"),
+    )
+
+    assert_as_all_splits(
+        b"ab\x80cd",
+        text.Utf8,
+        Error(text.Error(kind: text.InvalidByte, offset: 2, len: 1)),
+    )
+    assert_as_all_splits(
+        b"a\xc0\xaf",
+        text.Utf8,
+        Error(text.Error(kind: text.InvalidByte, offset: 1, len: 1)),
+    )
+    assert_as_all_splits(
+        b"a\xc1\xbf",
+        text.Utf8,
+        Error(text.Error(kind: text.InvalidByte, offset: 1, len: 1)),
+    )
+    assert_as_all_splits(
+        b"a\xe0\x80\xaf",
+        text.Utf8,
+        Error(text.Error(kind: text.InvalidByte, offset: 1, len: 1)),
+    )
+    assert_as_all_splits(
+        b"a\xe0\x9f\xbf",
+        text.Utf8,
+        Error(text.Error(kind: text.InvalidByte, offset: 1, len: 1)),
+    )
+    assert_as_all_splits(
+        b"a\xf0\x8f\xbf\xbf",
+        text.Utf8,
+        Error(text.Error(kind: text.InvalidByte, offset: 1, len: 1)),
+    )
+    assert_as_all_splits(
+        b"a\xf4\x90\x80\x80",
+        text.Utf8,
+        Error(text.Error(kind: text.InvalidByte, offset: 1, len: 1)),
+    )
+    assert_as_all_splits(
+        b"a\xf5\x80\x80\x80",
+        text.Utf8,
+        Error(text.Error(kind: text.InvalidByte, offset: 1, len: 1)),
+    )
+    assert_as_all_splits(
+        b"a\xed\xa0\x80",
+        text.Utf8,
+        Error(text.Error(kind: text.LoneSurrogate, offset: 1, len: 1)),
+    )
+    assert_as_all_splits(
+        b"a\xed\xbf\xbf",
+        text.Utf8,
+        Error(text.Error(kind: text.LoneSurrogate, offset: 1, len: 1)),
+    )
+    assert_as_all_splits(
+        b"a\xe2\x82X",
+        text.Utf8,
+        Error(text.Error(kind: text.InvalidByte, offset: 1, len: 2)),
+    )
+    assert_as_all_splits(
+        b"a\xf0\x9f\x98X",
+        text.Utf8,
+        Error(text.Error(kind: text.InvalidByte, offset: 1, len: 3)),
+    )
+    assert_as_all_splits(
+        b"a\xc2",
+        text.Utf8,
+        Error(text.Error(kind: text.Truncated, offset: 1, len: 1)),
+    )
+    assert_as_all_splits(
+        b"a\xe2\x82",
+        text.Utf8,
+        Error(text.Error(kind: text.Truncated, offset: 1, len: 2)),
+    )
+    assert_as_all_splits(
+        b"a\xf0\x9f\x98",
+        text.Utf8,
+        Error(text.Error(kind: text.Truncated, offset: 1, len: 3)),
+    )
+    // Error offsets after a UTF-8 BOM count the 3-byte BOM.
+    assert_auto_all_splits(
+        b"\xef\xbb\xbfok\xe2\x82X",
+        Error(text.Error(kind: text.InvalidByte, offset: 5, len: 2)),
+    )
+    Ok(())
+}
+
+@test
+fn text_utf16_and_utf32_surrogates_and_truncation() -> Result[(), ()] {
+    // UTF-16LE errors and exact byte offsets.
+    assert_as_all_splits(
+        b"A\x00x",
+        text.Utf16Le,
+        Error(text.Error(kind: text.Truncated, offset: 2, len: 1)),
+    )
+    assert_as_all_splits(
+        b"A\x00\x00\xdc",
+        text.Utf16Le,
+        Error(text.Error(kind: text.LoneSurrogate, offset: 2, len: 2)),
+    )
+    assert_as_all_splits(
+        b"A\x00\x00\xd8B\x00",
+        text.Utf16Le,
+        Error(text.Error(kind: text.LoneSurrogate, offset: 2, len: 2)),
+    )
+    assert_as_all_splits(
+        b"A\x00\x00\xd8\x01\xd8",
+        text.Utf16Le,
+        Error(text.Error(kind: text.LoneSurrogate, offset: 2, len: 2)),
+    )
+    assert_as_all_splits(
+        b"A\x00\x00\xd8",
+        text.Utf16Le,
+        Error(text.Error(kind: text.Truncated, offset: 2, len: 2)),
+    )
+    assert_as_all_splits(
+        b"A\x00\x00\xd8x",
+        text.Utf16Le,
+        Error(text.Error(kind: text.Truncated, offset: 2, len: 3)),
+    )
+    // UTF-16BE errors with BOM offset accounting.
+    assert_auto_all_splits(
+        b"\xfe\xff\x00A\xd8\x00\x00B",
+        Error(text.Error(kind: text.LoneSurrogate, offset: 4, len: 2)),
+    )
+    assert_auto_all_splits(
+        b"\xfe\xff\x00A\xdc\x00",
+        Error(text.Error(kind: text.LoneSurrogate, offset: 4, len: 2)),
+    )
+    assert_auto_all_splits(
+        b"\xfe\xff\x00A\xd8\x00",
+        Error(text.Error(kind: text.Truncated, offset: 4, len: 2)),
+    )
+
+    // UTF-32LE and UTF-32BE errors and offsets.
+    assert_as_all_splits(
+        b"A\x00\x00\x00x",
+        text.Utf32Le,
+        Error(text.Error(kind: text.Truncated, offset: 4, len: 1)),
+    )
+    assert_as_all_splits(
+        b"A\x00\x00\x00xyz",
+        text.Utf32Le,
+        Error(text.Error(kind: text.Truncated, offset: 4, len: 3)),
+    )
+    assert_as_all_splits(
+        b"A\x00\x00\x00\x00\xd8\x00\x00",
+        text.Utf32Le,
+        Error(text.Error(kind: text.LoneSurrogate, offset: 4, len: 4)),
+    )
+    assert_as_all_splits(
+        b"A\x00\x00\x00\xff\xdf\x00\x00",
+        text.Utf32Le,
+        Error(text.Error(kind: text.LoneSurrogate, offset: 4, len: 4)),
+    )
+    assert_as_all_splits(
+        b"A\x00\x00\x00\x00\x00\x11\x00",
+        text.Utf32Le,
+        Error(text.Error(kind: text.InvalidByte, offset: 4, len: 4)),
+    )
+    assert_auto_all_splits(
+        b"\x00\x00\xfe\xff\x00\x00\x00A\x00\x11\x00\x00",
+        Error(text.Error(kind: text.InvalidByte, offset: 8, len: 4)),
+    )
+    assert_auto_all_splits(
+        b"\xff\xfe\x00\x00A\x00\x00\x00\x00\xdc\x00\x00",
+        Error(text.Error(kind: text.LoneSurrogate, offset: 8, len: 4)),
+    )
+    Ok(())
+}
+
+@test
+fn text_windows1252_strict_and_latin1_exhaustive() -> Result[(), ()] {
+    // Every byte 0x00..=0xFF in Latin-1 maps to its identity Unicode scalar, including C1 controls.
+    let mut all_latin1: Bytes = list.with_capacity(256)
+    let mut expected_latin1 = string.with_capacity(512)
+    for b in 0u64 .. 256 {
+        list.push(mut all_latin1, int.narrow(b))
+        string.push_char(mut expected_latin1, option.unwrap(char.from_u32(int.narrow(b))))
+    }
+    assert_as_all_splits(all_latin1, text.Latin1, Ok(expected_latin1))
+
+    // Strict Windows-1252 rejects the 5 undefined bytes at exact offset.
+    for undef in [0x81u8, 0x8Du8, 0x8Fu8, 0x90u8, 0x9Du8] {
+        let mut buf: Bytes = list.new()
+        list.append(mut buf, b"item=")
+        list.push(mut buf, undef)
+        list.append(mut buf, b";")
+        assert_as_all_splits(
+            buf,
+            text.Windows1252,
+            Error(text.Error(kind: text.InvalidByte, offset: 5, len: 1)),
+        )
+    }
+
+    // All 27 defined bytes in 0x80..=0x9F match Unicode CP1252.TXT.
+    let cp1252_defined =
+        b"\x80\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8e\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9e\x9f"
+    let cp1252_expected =
+        "\u{20ac}\u{201a}\u{0192}\u{201e}\u{2026}\u{2020}\u{2021}\u{02c6}\u{2030}\u{0160}\u{2039}\u{0152}\u{017d}\u{2018}\u{2019}\u{201c}\u{201d}\u{2022}\u{2013}\u{2014}\u{02dc}\u{2122}\u{0161}\u{203a}\u{0153}\u{017e}\u{0178}"
+    assert_as_all_splits(cp1252_defined, text.Windows1252, Ok(cp1252_expected))
+
+    // Windows-1252 and Latin-1 are never guessed by auto(): non-UTF-8 bytes fail as UTF-8.
+    assert_auto_all_splits(
+        b"Caf\xe9 \x80",
+        Error(text.Error(kind: text.InvalidByte, offset: 3, len: 1)),
+    )
+    assert_as_all_splits(b"Caf\xe9 \x80", text.Windows1252, Ok("Caf\u{00e9} \u{20ac}"))
+    assert_as_all_splits(b"Caf\xe9 \xa3", text.Latin1, Ok("Caf\u{00e9} \u{00a3}"))
+    Ok(())
+}
+
+@test
+fn text_decoder_refuses_calls_after_finish_or_error() -> Result[(), ()] {
+    let mut d = text.auto()
+    let mut out = string.new()
+    assert(text.encoding(d) == None)
+    assert(text.feed(mut d, b"", mut out) == Ok(()))
+    assert(text.feed(mut d, b"\xff", mut out) == Ok(()))
+    assert(text.encoding(d) == None)
+    assert(text.feed(mut d, b"", mut out) == Ok(()))
+    assert(text.feed(mut d, b"\xfe", mut out) == Ok(()))
+    // Still ambiguous between UTF-16LE and UTF-32LE until the next bytes or finish.
+    assert(text.encoding(d) == None)
+    assert(text.feed(mut d, b"A\x00", mut out) == Ok(()))
+    assert(text.encoding(d) == Some(text.Utf16Le))
+    assert(text.has_bom(d))
+    assert(text.bom_len(d) == 2)
+    assert(text.finish(mut d, mut out) == Ok(()))
+    assert(out == "A")
+    assert(
+        text.feed(mut d, b"B\x00", mut out)
+            == Error(text.Error(kind: text.AlreadyFinished, offset: 4, len: 0)),
+    )
+    assert(
+        text.finish(mut d, mut out)
+            == Error(text.Error(kind: text.AlreadyFinished, offset: 4, len: 0)),
+    )
+
+    let mut bad = text.with_encoding(text.Utf8)
+    let mut out2 = string.new()
+    assert(
+        text.feed(mut bad, b"ok\xff", mut out2)
+            == Error(text.Error(kind: text.InvalidByte, offset: 2, len: 1)),
+    )
+    assert(out2 == "ok")
+    assert(
+        text.feed(mut bad, b"more", mut out2)
+            == Error(text.Error(kind: text.AlreadyFinished, offset: 3, len: 0)),
+    )
+    assert(
+        text.finish(mut bad, mut out2)
+            == Error(text.Error(kind: text.AlreadyFinished, offset: 3, len: 0)),
+    )
+    Ok(())
+}

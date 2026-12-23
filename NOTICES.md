@@ -122,3 +122,15 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+## Unicode Character Database and Encoding Standard
+
+The `text` module follows the Unicode Standard (UTF-8 Table 3-7, Section 3.9
+maximal subpart error reporting, UTF-16/UTF-32 scalar validation) and the
+Unicode Consortium's published Windows-1252 mapping table
+[`CP1252.TXT`](https://www.unicode.org/Public/MAPPINGS/VENDORS/MICSFT/WINDOWS/CP1252.TXT)
+(SHA-256 `f607ae328b4dff5e9bfef725f5fff0ae23f38797f8a5b95998a0d2735c0e8fad`)
+together with the WHATWG Encoding Standard
+[`index-windows-1252.txt`](https://encoding.spec.whatwg.org/index-windows-1252.txt)
+for reference verification. Unicode data files are used under the Unicode
+License v3 (`https://www.unicode.org/license.txt`).

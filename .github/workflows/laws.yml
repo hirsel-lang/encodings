@@ -18,7 +18,7 @@ jobs:
     with:
       seed: bootstrap-d273a171
       seed-sha256: 02f5814e9f9b7ccfe7e20e2467185fdc2b4fef3702508156ac2e5f98a6f3119e
-      floors: '{".": 27}'
+      floors: '{".": 33}'
       required: |-
         hirsel.ai/encodings@1/laws/ascii85_partial_blocks_frames_and_zeroes
         hirsel.ai/encodings@1/laws/ascii85_rejects_ambiguous_tails_and_overflow
@@ -45,5 +45,11 @@ jobs:
         hirsel.ai/encodings@1/laws/punycode_long_text
         hirsel.ai/encodings@1/laws/rfc3492_section_7_1
         hirsel.ai/encodings@1/laws/rfc4648_section_10
+        hirsel.ai/encodings@1/laws/text_bom_longest_first_and_overlapping_prefixes
+        hirsel.ai/encodings@1/laws/text_decoder_refuses_calls_after_finish_or_error
+        hirsel.ai/encodings@1/laws/text_streaming_chunk_independence_all_encodings
+        hirsel.ai/encodings@1/laws/text_utf16_and_utf32_surrogates_and_truncation
+        hirsel.ai/encodings@1/laws/text_utf8_exact_error_positions_and_surrogates
+        hirsel.ai/encodings@1/laws/text_windows1252_strict_and_latin1_exhaustive
         hirsel.ai/encodings@1/laws/unicode_extremes_mixed_scripts_and_basic_delimiter
         hirsel.ai/encodings@1/laws/z85_network_order_and_full_word_boundary

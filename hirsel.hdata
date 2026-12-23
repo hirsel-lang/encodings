@@ -12,6 +12,7 @@ pkg_v1.Package(
         ("bech32.hirsel", "bech32"),
         ("base85.hirsel", "base85"),
         ("punycode.hirsel", "punycode"),
+        ("text.hirsel", "text"),
     ],
     dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
     tests: Some(Tests(
@@ -19,6 +20,7 @@ pkg_v1.Package(
             ("laws.hirsel", "laws"),
             ("bech32_laws.hirsel", "laws"),
             ("punycode_laws.hirsel", "laws"),
+            ("text_laws.hirsel", "laws"),
         ],
         root_limit: Some(67108864),
         grants: [],

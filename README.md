@@ -92,6 +92,20 @@ These helpers enforce a single nonempty label, ASCII letters, digits and
 interior hyphens for the ASCII portion, and the 63-byte wire limit.
 Apply IDNA mapping, normalization and Unicode policy separately.
 
+## Streaming text
+
+`text.auto()` decodes UTF-8, UTF-16LE, UTF-16BE, UTF-32LE and UTF-32BE with
+longest-BOM-first detection (`FF FE 00 00` before `FF FE`), stripping any
+detected byte-order mark and defaulting to UTF-8 when none is present.
+`text.with_encoding(encoding)` pins an explicit encoding without stripping a
+leading `U+FEFF`, and is required for `Windows1252` (strict Unicode
+`CP1252.TXT`, rejecting `0x81`, `0x8D`, `0x8F`, `0x90` and `0x9D`) and
+`Latin1` (`0x00..=0xFF` to `U+0000..=U+00FF`). `text.feed` and `text.finish`
+stream arbitrary chunk boundaries and return exact zero-based byte offsets
+and maximal-subpart lengths on invalid bytes, lone surrogates or truncated
+tails. `text.decode`, `text.decode_as` and `text.detect_bom` wrap the same
+engine for complete buffers.
+
 ## Verification
 
 Run `hirsel fmt --check .`, `hirsel check .`, `hirsel test . --all --rerun` and

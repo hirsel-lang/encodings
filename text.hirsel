@@ -1,0 +1,685 @@
+//! Streaming text decoder with longest-BOM-first detection and exact byte error positions.
+
+pub type Encoding: key + send = Utf8 | Utf16Le | Utf16Be | Utf32Le | Utf32Be | Windows1252 | Latin1
+
+pub type ErrorKind: key + send = InvalidByte | LoneSurrogate | Truncated | AlreadyFinished
+
+pub type Error: key + send {
+    kind: ErrorKind,
+    offset: u64,
+    len: u64,
+}
+
+pub type Decoded: key + send {
+    text: String,
+    encoding: Encoding,
+    bom_len: u64,
+}
+
+type Phase: key + send = Sniffing | Decoding | Done | Failed
+
+pub type Decoder: send {
+    phase: Phase,
+    encoding: Encoding,
+    bom_detected: u8,
+    bom_len: u8,
+    bom_buf: Inline[u8, 4],
+    pending_len: u8,
+    pending_need: u8,
+    pending_lo: u8,
+    pending_hi: u8,
+    pending_buf: Inline[u8, 4],
+    pending_offset: u64,
+    high_surrogate: u16,
+    high_offset: u64,
+    consumed: u64,
+}
+
+// Unicode CP1252.TXT mapping for 0x80..=0x9F; 0 marks the five undefined bytes.
+const CP1252_HIGH: Inline[
+    u32,
+    32,
+] = [
+    0x20AC,
+    0,
+    0x201A,
+    0x0192,
+    0x201E,
+    0x2026,
+    0x2020,
+    0x2021,
+    0x02C6,
+    0x2030,
+    0x0160,
+    0x2039,
+    0x0152,
+    0,
+    0x017D,
+    0,
+    0,
+    0x2018,
+    0x2019,
+    0x201C,
+    0x201D,
+    0x2022,
+    0x2013,
+    0x2014,
+    0x02DC,
+    0x2122,
+    0x0161,
+    0x203A,
+    0x0153,
+    0,
+    0x017E,
+    0x0178,
+]
+
+/// Detects a leading byte-order mark, checking four-byte marks before two-byte prefixes.
+pub fn detect_bom(data: Bytes) -> Option[(Encoding, u64)] noalloc {
+    let n = list.len(data)
+    if n >= 4 {
+        if data[0] == 0xFF && data[1] == 0xFE && data[2] == 0x00 && data[3] == 0x00 {
+            return Some((Utf32Le, 4))
+        }
+        if data[0] == 0x00 && data[1] == 0x00 && data[2] == 0xFE && data[3] == 0xFF {
+            return Some((Utf32Be, 4))
+        }
+    }
+    if n >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+        return Some((Utf8, 3))
+    }
+    if n >= 2 {
+        if data[0] == 0xFF && data[1] == 0xFE {
+            return Some((Utf16Le, 2))
+        }
+        if data[0] == 0xFE && data[1] == 0xFF {
+            return Some((Utf16Be, 2))
+        }
+    }
+    None
+}
+
+/// Streaming decoder that sniffs a leading BOM (longest first) and defaults to UTF-8.
+pub fn auto() -> Decoder noalloc {
+    Decoder(
+        phase: Sniffing,
+        encoding: Utf8,
+        bom_detected: 0,
+        bom_len: 0,
+        bom_buf: [0, 0, 0, 0],
+        pending_len: 0,
+        pending_need: 0,
+        pending_lo: 0x80,
+        pending_hi: 0xBF,
+        pending_buf: [0, 0, 0, 0],
+        pending_offset: 0,
+        high_surrogate: 0,
+        high_offset: 0,
+        consumed: 0,
+    )
+}
+
+/// Streaming decoder pinned to an explicit encoding with no BOM stripping.
+pub fn with_encoding(encoding: Encoding) -> Decoder noalloc {
+    Decoder(
+        phase: Decoding,
+        encoding: encoding,
+        bom_detected: 0,
+        bom_len: 0,
+        bom_buf: [0, 0, 0, 0],
+        pending_len: 0,
+        pending_need: 0,
+        pending_lo: 0x80,
+        pending_hi: 0xBF,
+        pending_buf: [0, 0, 0, 0],
+        pending_offset: 0,
+        high_surrogate: 0,
+        high_offset: 0,
+        consumed: 0,
+    )
+}
+
+pub fn encoding(d: Decoder) -> Option[Encoding] noalloc {
+    if d.phase == Sniffing {
+        None
+    } else {
+        Some(d.encoding)
+    }
+}
+
+pub fn bom_len(d: Decoder) -> u64 noalloc {
+    int.widen(d.bom_detected)
+}
+
+pub fn has_bom(d: Decoder) -> bool noalloc {
+    d.bom_detected != 0
+}
+
+pub fn bytes_consumed(d: Decoder) -> u64 noalloc {
+    d.consumed
+}
+
+fn fail(mut d: Decoder, kind: ErrorKind, offset: u64, len: u64) -> Result[(), Error] noalloc {
+    d.phase = Failed
+    Error(Error(kind: kind, offset: offset, len: len))
+}
+
+fn utf8_lead_len(b: u8) -> u64 noalloc {
+    if b < 0x80 {
+        1
+    } else if b >= 0xC2 && b <= 0xDF {
+        2
+    } else if b >= 0xE0 && b <= 0xEF {
+        3
+    } else if b >= 0xF0 && b <= 0xF4 {
+        4
+    } else {
+        0
+    }
+}
+
+fn utf8_bulk_split(src: Bytes, start: u64, end: u64) -> u64 noalloc {
+    if end <= start || src[end - 1] < 0x80 {
+        return end
+    }
+    let max_back = if end - start < 3 {
+        end - start
+    } else {
+        3
+    }
+    let mut back = 1u64
+    while back <= max_back {
+        let idx = end - back
+        let b = src[idx]
+        if (b & 0xC0) != 0x80 {
+            let need = utf8_lead_len(b)
+            if need > back {
+                return idx
+            }
+            return end
+        }
+        back += 1
+    }
+    end
+}
+
+fn decode_utf8_byte(mut d: Decoder, b: u8, cur_offset: u64, mut out: String) -> Result[(), Error] {
+    if d.pending_len == 0 {
+        if b < 0x80 {
+            string.push_char(mut out, option.unwrap(char.from_u32(int.widen(b))))
+            return Ok(())
+        }
+        if b >= 0xC2 && b <= 0xDF {
+            d.pending_buf[0] = b
+            d.pending_len = 1
+            d.pending_need = 2
+            d.pending_lo = 0x80
+            d.pending_hi = 0xBF
+            d.pending_offset = cur_offset
+            return Ok(())
+        }
+        if b == 0xE0 {
+            d.pending_buf[0] = b
+            d.pending_len = 1
+            d.pending_need = 3
+            d.pending_lo = 0xA0
+            d.pending_hi = 0xBF
+            d.pending_offset = cur_offset
+            return Ok(())
+        }
+        if (b >= 0xE1 && b <= 0xEC) || (b >= 0xEE && b <= 0xEF) {
+            d.pending_buf[0] = b
+            d.pending_len = 1
+            d.pending_need = 3
+            d.pending_lo = 0x80
+            d.pending_hi = 0xBF
+            d.pending_offset = cur_offset
+            return Ok(())
+        }
+        if b == 0xED {
+            d.pending_buf[0] = b
+            d.pending_len = 1
+            d.pending_need = 3
+            d.pending_lo = 0x80
+            d.pending_hi = 0x9F
+            d.pending_offset = cur_offset
+            return Ok(())
+        }
+        if b == 0xF0 {
+            d.pending_buf[0] = b
+            d.pending_len = 1
+            d.pending_need = 4
+            d.pending_lo = 0x90
+            d.pending_hi = 0xBF
+            d.pending_offset = cur_offset
+            return Ok(())
+        }
+        if b >= 0xF1 && b <= 0xF3 {
+            d.pending_buf[0] = b
+            d.pending_len = 1
+            d.pending_need = 4
+            d.pending_lo = 0x80
+            d.pending_hi = 0xBF
+            d.pending_offset = cur_offset
+            return Ok(())
+        }
+        if b == 0xF4 {
+            d.pending_buf[0] = b
+            d.pending_len = 1
+            d.pending_need = 4
+            d.pending_lo = 0x80
+            d.pending_hi = 0x8F
+            d.pending_offset = cur_offset
+            return Ok(())
+        }
+        return fail(mut d, InvalidByte, cur_offset, 1)
+    }
+
+    if b < d.pending_lo || b > d.pending_hi {
+        if d.pending_len == 1 && d.pending_buf[0] == 0xED && b >= 0xA0 && b <= 0xBF {
+            return fail(mut d, LoneSurrogate, d.pending_offset, 1)
+        }
+        return fail(mut d, InvalidByte, d.pending_offset, int.widen(d.pending_len))
+    }
+
+    let idx: u64 = int.widen(d.pending_len)
+    d.pending_buf[idx] = b
+    d.pending_len += 1
+    d.pending_lo = 0x80
+    d.pending_hi = 0xBF
+
+    if d.pending_len == d.pending_need {
+        let b0: u32 = int.widen(d.pending_buf[0])
+        let b1: u32 = int.widen(d.pending_buf[1])
+        let cp: u32 = if d.pending_need == 2 {
+            ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+        } else if d.pending_need == 3 {
+            let b2: u32 = int.widen(d.pending_buf[2])
+            ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+        } else {
+            let b2: u32 = int.widen(d.pending_buf[2])
+            let b3: u32 = int.widen(d.pending_buf[3])
+            ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+        }
+        string.push_char(mut out, option.unwrap(char.from_u32(cp)))
+        d.pending_len = 0
+    }
+    Ok(())
+}
+
+fn decode_utf8_span(
+    mut d: Decoder,
+    src: Bytes,
+    start: u64,
+    end: u64,
+    base_offset: u64,
+    mut out: String,
+) -> Result[(), Error] {
+    let mut i = start
+    while i < end && d.pending_len > 0 {
+        decode_utf8_byte(mut d, src[i], base_offset + (i - start), mut out)?
+        i += 1
+    }
+    if i >= end {
+        return Ok(())
+    }
+
+    let split = utf8_bulk_split(src, i, end)
+    if split > i {
+        if let Some(valid) = string.view_utf8(list.slice(src, i, split)) {
+            string.push(mut out, valid)
+            i = split
+        }
+    }
+
+    while i < end {
+        decode_utf8_byte(mut d, src[i], base_offset + (i - start), mut out)?
+        i += 1
+    }
+    Ok(())
+}
+
+fn decode_utf16_unit(
+    mut d: Decoder,
+    unit: u16,
+    unit_offset: u64,
+    mut out: String,
+) -> Result[(), Error] {
+    if d.high_surrogate != 0 {
+        if unit >= 0xDC00 && unit <= 0xDFFF {
+            let hi: u32 = int.widen(d.high_surrogate - 0xD800)
+            let lo: u32 = int.widen(unit - 0xDC00)
+            let cp: u32 = 0x10000 + ((hi << 10) | lo)
+            string.push_char(mut out, option.unwrap(char.from_u32(cp)))
+            d.high_surrogate = 0
+            return Ok(())
+        }
+        return fail(mut d, LoneSurrogate, d.high_offset, 2)
+    }
+    if unit < 0xD800 || unit > 0xDFFF {
+        string.push_char(mut out, option.unwrap(char.from_u32(int.widen(unit))))
+        return Ok(())
+    }
+    if unit <= 0xDBFF {
+        d.high_surrogate = unit
+        d.high_offset = unit_offset
+        return Ok(())
+    }
+    fail(mut d, LoneSurrogate, unit_offset, 2)
+}
+
+fn decode_utf16_span(
+    mut d: Decoder,
+    src: Bytes,
+    start: u64,
+    end: u64,
+    base_offset: u64,
+    le: bool,
+    mut out: String,
+) -> Result[(), Error] {
+    let mut i = start
+    if d.pending_len == 1 && i < end {
+        let b0: u16 = int.widen(d.pending_buf[0])
+        let b1: u16 = int.widen(src[i])
+        let unit: u16 = if le {
+            b0 | (b1 << 8)
+        } else {
+            (b0 << 8) | b1
+        }
+        d.pending_len = 0
+        decode_utf16_unit(mut d, unit, d.pending_offset, mut out)?
+        i += 1
+    }
+
+    while i + 1 < end {
+        let b0: u16 = int.widen(src[i])
+        let b1: u16 = int.widen(src[i + 1])
+        let unit: u16 = if le {
+            b0 | (b1 << 8)
+        } else {
+            (b0 << 8) | b1
+        }
+        decode_utf16_unit(mut d, unit, base_offset + (i - start), mut out)?
+        i += 2
+    }
+
+    if i < end {
+        d.pending_buf[0] = src[i]
+        d.pending_len = 1
+        d.pending_offset = base_offset + (i - start)
+    }
+    Ok(())
+}
+
+fn decode_utf32_word(
+    mut d: Decoder,
+    cp: u32,
+    unit_offset: u64,
+    mut out: String,
+) -> Result[(), Error] {
+    if cp >= 0xD800 && cp <= 0xDFFF {
+        return fail(mut d, LoneSurrogate, unit_offset, 4)
+    }
+    if cp > 0x10FFFF {
+        return fail(mut d, InvalidByte, unit_offset, 4)
+    }
+    string.push_char(mut out, option.unwrap(char.from_u32(cp)))
+    Ok(())
+}
+
+fn decode_utf32_span(
+    mut d: Decoder,
+    src: Bytes,
+    start: u64,
+    end: u64,
+    base_offset: u64,
+    le: bool,
+    mut out: String,
+) -> Result[(), Error] {
+    let mut i = start
+    if d.pending_len > 0 {
+        while i < end && d.pending_len < 4 {
+            let idx: u64 = int.widen(d.pending_len)
+            d.pending_buf[idx] = src[i]
+            d.pending_len += 1
+            i += 1
+        }
+        if d.pending_len < 4 {
+            return Ok(())
+        }
+        let b0: u32 = int.widen(d.pending_buf[0])
+        let b1: u32 = int.widen(d.pending_buf[1])
+        let b2: u32 = int.widen(d.pending_buf[2])
+        let b3: u32 = int.widen(d.pending_buf[3])
+        let cp: u32 = if le {
+            b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+        } else {
+            (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+        }
+        d.pending_len = 0
+        decode_utf32_word(mut d, cp, d.pending_offset, mut out)?
+    }
+
+    while i + 3 < end {
+        let b0: u32 = int.widen(src[i])
+        let b1: u32 = int.widen(src[i + 1])
+        let b2: u32 = int.widen(src[i + 2])
+        let b3: u32 = int.widen(src[i + 3])
+        let cp: u32 = if le {
+            b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+        } else {
+            (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+        }
+        decode_utf32_word(mut d, cp, base_offset + (i - start), mut out)?
+        i += 4
+    }
+
+    if i < end {
+        d.pending_offset = base_offset + (i - start)
+        let mut k = 0u64
+        while i < end {
+            d.pending_buf[k] = src[i]
+            k += 1
+            i += 1
+        }
+        d.pending_len = int.narrow(k)
+    }
+    Ok(())
+}
+
+fn decode_single_byte_span(
+    mut d: Decoder,
+    src: Bytes,
+    start: u64,
+    end: u64,
+    base_offset: u64,
+    windows1252: bool,
+    mut out: String,
+) -> Result[(), Error] {
+    let mut i = start
+    while i < end {
+        let run = i
+        while i < end && src[i] < 0x80 {
+            i += 1
+        }
+        if i > run {
+            let valid = option.unwrap(string.view_utf8(list.slice(src, run, i)))
+            string.push(mut out, valid)
+        }
+        if i < end {
+            let b = src[i]
+            let cp: u32 = if windows1252 && b < 0xA0 {
+                let mapped = CP1252_HIGH[int.widen(b - 0x80)]
+                if mapped == 0 {
+                    return fail(mut d, InvalidByte, base_offset + (i - start), 1)
+                }
+                mapped
+            } else {
+                int.widen(b)
+            }
+            string.push_char(mut out, option.unwrap(char.from_u32(cp)))
+            i += 1
+        }
+    }
+    Ok(())
+}
+
+fn decode_span(
+    mut d: Decoder,
+    src: Bytes,
+    start: u64,
+    end: u64,
+    base_offset: u64,
+    mut out: String,
+) -> Result[(), Error] {
+    if start >= end {
+        return Ok(())
+    }
+    match d.encoding {
+        Utf8 => decode_utf8_span(mut d, src, start, end, base_offset, mut out),
+        Utf16Le => decode_utf16_span(mut d, src, start, end, base_offset, true, mut out),
+        Utf16Be => decode_utf16_span(mut d, src, start, end, base_offset, false, mut out),
+        Utf32Le => decode_utf32_span(mut d, src, start, end, base_offset, true, mut out),
+        Utf32Be => decode_utf32_span(mut d, src, start, end, base_offset, false, mut out),
+        Windows1252 => decode_single_byte_span(mut d, src, start, end, base_offset, true, mut out),
+        Latin1 => decode_single_byte_span(mut d, src, start, end, base_offset, false, mut out),
+    }
+}
+
+fn resolve_bom(mut d: Decoder, enc: Encoding, bom_bytes: u8, mut out: String) -> Result[(), Error] {
+    d.phase = Decoding
+    d.encoding = enc
+    d.bom_detected = bom_bytes
+    let replay_start: u64 = int.widen(bom_bytes)
+    let replay_end: u64 = int.widen(d.bom_len)
+    if replay_start >= replay_end {
+        return Ok(())
+    }
+    let mut replay: Bytes = list.with_capacity(replay_end - replay_start)
+    let mut k = replay_start
+    while k < replay_end {
+        list.push(mut replay, d.bom_buf[k])
+        k += 1
+    }
+    decode_span(mut d, replay, 0, list.len(replay), replay_start, mut out)
+}
+
+/// Feeds the next chunk of input bytes and appends decoded UTF-8 scalars to `out`.
+pub fn feed(mut d: Decoder, chunk: Bytes, mut out: String) -> Result[(), Error] {
+    if d.phase == Done || d.phase == Failed {
+        return Error(Error(kind: AlreadyFinished, offset: d.consumed, len: 0))
+    }
+    let n = list.len(chunk)
+    if n == 0 {
+        return Ok(())
+    }
+    let mut pos = 0u64
+    if d.phase == Sniffing {
+        if d.bom_len == 0 {
+            let b0 = chunk[0]
+            if b0 != 0xFF && b0 != 0xFE && b0 != 0xEF && b0 != 0x00 {
+                d.phase = Decoding
+                d.encoding = Utf8
+                d.bom_detected = 0
+            }
+        }
+        while d.phase == Sniffing && pos < n {
+            let idx: u64 = int.widen(d.bom_len)
+            d.bom_buf[idx] = chunk[pos]
+            d.bom_len += 1
+            pos += 1
+            d.consumed += 1
+            let b0 = d.bom_buf[0]
+            if b0 == 0xFF {
+                if d.bom_len == 2 && d.bom_buf[1] != 0xFE {
+                    resolve_bom(mut d, Utf8, 0, mut out)?
+                } else if d.bom_len == 3 && d.bom_buf[2] != 0x00 {
+                    resolve_bom(mut d, Utf16Le, 2, mut out)?
+                } else if d.bom_len == 4 {
+                    if d.bom_buf[3] == 0x00 {
+                        resolve_bom(mut d, Utf32Le, 4, mut out)?
+                    } else {
+                        resolve_bom(mut d, Utf16Le, 2, mut out)?
+                    }
+                }
+            } else if b0 == 0x00 {
+                if d.bom_len == 2 && d.bom_buf[1] != 0x00 {
+                    resolve_bom(mut d, Utf8, 0, mut out)?
+                } else if d.bom_len == 3 && d.bom_buf[2] != 0xFE {
+                    resolve_bom(mut d, Utf8, 0, mut out)?
+                } else if d.bom_len == 4 {
+                    if d.bom_buf[3] == 0xFF {
+                        resolve_bom(mut d, Utf32Be, 4, mut out)?
+                    } else {
+                        resolve_bom(mut d, Utf8, 0, mut out)?
+                    }
+                }
+            } else if b0 == 0xEF {
+                if d.bom_len == 2 && d.bom_buf[1] != 0xBB {
+                    resolve_bom(mut d, Utf8, 0, mut out)?
+                } else if d.bom_len == 3 {
+                    if d.bom_buf[2] == 0xBF {
+                        resolve_bom(mut d, Utf8, 3, mut out)?
+                    } else {
+                        resolve_bom(mut d, Utf8, 0, mut out)?
+                    }
+                }
+            } else if b0 == 0xFE {
+                if d.bom_len == 2 {
+                    if d.bom_buf[1] == 0xFF {
+                        resolve_bom(mut d, Utf16Be, 2, mut out)?
+                    } else {
+                        resolve_bom(mut d, Utf8, 0, mut out)?
+                    }
+                }
+            }
+        }
+    }
+    if pos < n {
+        let base_offset = d.consumed
+        d.consumed += n - pos
+        decode_span(mut d, chunk, pos, n, base_offset, mut out)?
+    }
+    Ok(())
+}
+
+/// Finishes the stream, resolving any pending BOM prefix and rejecting truncated tails.
+pub fn finish(mut d: Decoder, mut out: String) -> Result[(), Error] {
+    if d.phase == Done || d.phase == Failed {
+        return Error(Error(kind: AlreadyFinished, offset: d.consumed, len: 0))
+    }
+    if d.phase == Sniffing {
+        if d.bom_len >= 2 && d.bom_buf[0] == 0xFF && d.bom_buf[1] == 0xFE {
+            resolve_bom(mut d, Utf16Le, 2, mut out)?
+        } else {
+            resolve_bom(mut d, Utf8, 0, mut out)?
+        }
+    }
+    if d.high_surrogate != 0 {
+        let len: u64 = 2 + int.widen(d.pending_len)
+        return fail(mut d, Truncated, d.high_offset, len)
+    }
+    if d.pending_len > 0 {
+        return fail(mut d, Truncated, d.pending_offset, int.widen(d.pending_len))
+    }
+    d.phase = Done
+    Ok(())
+}
+
+/// Decodes a complete byte slice using longest-BOM-first detection, defaulting to UTF-8.
+pub fn decode(data: Bytes) -> Result[Decoded, Error] {
+    let mut d = auto()
+    let mut out = string.with_capacity(list.len(data))
+    feed(mut d, data, mut out)?
+    finish(mut d, mut out)?
+    Ok(Decoded(text: take out, encoding: d.encoding, bom_len: int.widen(d.bom_detected)))
+}
+
+/// Decodes a complete byte slice with an explicit encoding and no BOM stripping.
+pub fn decode_as(data: Bytes, encoding: Encoding) -> Result[String, Error] {
+    let mut d = with_encoding(encoding)
+    let mut out = string.with_capacity(list.len(data))
+    feed(mut d, data, mut out)?
+    finish(mut d, mut out)?
+    Ok(take out)
+}
