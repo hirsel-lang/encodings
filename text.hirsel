@@ -434,8 +434,9 @@ fn decode_utf16_span(
             let unit: u16 = u0 | (u1 << 8)
             if d.high_surrogate == 0 && (unit < 0xD800 || unit > 0xDFFF) {
                 push_utf8_bytes(mut buf, int.widen(unit))
-            } else if let Error(e) =
-                decode_utf16_unit_bytes(mut d, unit, base_offset + (i - start), mut buf) {
+            } else if let Error(
+                e,
+            ) = decode_utf16_unit_bytes(mut d, unit, base_offset + (i - start), mut buf) {
                 flush_utf8_bytes(mut out, buf)
                 return Error(e)
             }
@@ -455,8 +456,9 @@ fn decode_utf16_span(
             let unit: u16 = (u0 << 8) | u1
             if d.high_surrogate == 0 && (unit < 0xD800 || unit > 0xDFFF) {
                 push_utf8_bytes(mut buf, int.widen(unit))
-            } else if let Error(e) =
-                decode_utf16_unit_bytes(mut d, unit, base_offset + (i - start), mut buf) {
+            } else if let Error(
+                e,
+            ) = decode_utf16_unit_bytes(mut d, unit, base_offset + (i - start), mut buf) {
                 flush_utf8_bytes(mut out, buf)
                 return Error(e)
             }
@@ -545,8 +547,9 @@ fn decode_utf32_span(
             let cp: u32 = u0 | (u1 << 8) | (u2 << 16) | (u3 << 24)
             if cp < 0xD800 || (cp > 0xDFFF && cp <= 0x10FFFF) {
                 push_utf8_bytes(mut buf, cp)
-            } else if let Error(e) =
-                decode_utf32_word_bytes(mut d, cp, base_offset + (i - start), mut buf) {
+            } else if let Error(
+                e,
+            ) = decode_utf32_word_bytes(mut d, cp, base_offset + (i - start), mut buf) {
                 flush_utf8_bytes(mut out, buf)
                 return Error(e)
             }
@@ -570,8 +573,9 @@ fn decode_utf32_span(
             let cp: u32 = (u0 << 24) | (u1 << 16) | (u2 << 8) | u3
             if cp < 0xD800 || (cp > 0xDFFF && cp <= 0x10FFFF) {
                 push_utf8_bytes(mut buf, cp)
-            } else if let Error(e) =
-                decode_utf32_word_bytes(mut d, cp, base_offset + (i - start), mut buf) {
+            } else if let Error(
+                e,
+            ) = decode_utf32_word_bytes(mut d, cp, base_offset + (i - start), mut buf) {
                 flush_utf8_bytes(mut out, buf)
                 return Error(e)
             }
