@@ -18,6 +18,11 @@ jobs:
     with:
       seed: bootstrap-f6e2ac89
       seed-sha256: 2f310795e2eb3fce91500b24ed748910ea4832680ce69d81d5a9fe9891bf8eb1
+      paths: |-
+        .
+        tools/text_decode_bench
+      tests: |-
+        .
       floors: '{".": 35}'
       required: |-
         hirsel.ai/encodings@1/laws/ascii85_partial_blocks_frames_and_zeroes
