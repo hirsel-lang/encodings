@@ -1,66 +1,636 @@
-//! Base conversion in little-endian digits. Leading zeros are counted separately.
+//! Base conversion in base-58^10 / base-2^64 limbs. Leading zeros are counted separately.
 
 pub type Alphabet: key + send = Bitcoin | Flickr
 
 pub type Error: key + send = InvalidDigit()
 
-fn alphabet(kind: Alphabet) -> Bytes {
-    match kind {
-        Bitcoin => b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz",
-        Flickr => b"123456789abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ",
+const BASE58_5: u64 = 656356768
+
+const BASE58_10: u64 = 430804206899405824
+
+const BASE58_10_NORM: u64 = 13785734620780986368
+
+const BASE58_10_RECIP: u64 = 6236914525665173804
+
+const POW58: Inline[
+    u64,
+    11,
+] = [
+    1,
+    58,
+    3364,
+    195112,
+    11316496,
+    656356768,
+    38068692544,
+    2207984167552,
+    128063081718016,
+    7427658739644928,
+    430804206899405824,
+]
+
+const BITCOIN_BYTES: Inline[
+    u8,
+    58,
+] = [
+    b'1',
+    b'2',
+    b'3',
+    b'4',
+    b'5',
+    b'6',
+    b'7',
+    b'8',
+    b'9',
+    b'A',
+    b'B',
+    b'C',
+    b'D',
+    b'E',
+    b'F',
+    b'G',
+    b'H',
+    b'J',
+    b'K',
+    b'L',
+    b'M',
+    b'N',
+    b'P',
+    b'Q',
+    b'R',
+    b'S',
+    b'T',
+    b'U',
+    b'V',
+    b'W',
+    b'X',
+    b'Y',
+    b'Z',
+    b'a',
+    b'b',
+    b'c',
+    b'd',
+    b'e',
+    b'f',
+    b'g',
+    b'h',
+    b'i',
+    b'j',
+    b'k',
+    b'm',
+    b'n',
+    b'o',
+    b'p',
+    b'q',
+    b'r',
+    b's',
+    b't',
+    b'u',
+    b'v',
+    b'w',
+    b'x',
+    b'y',
+    b'z',
+]
+
+const FLICKR_BYTES: Inline[
+    u8,
+    58,
+] = [
+    b'1',
+    b'2',
+    b'3',
+    b'4',
+    b'5',
+    b'6',
+    b'7',
+    b'8',
+    b'9',
+    b'a',
+    b'b',
+    b'c',
+    b'd',
+    b'e',
+    b'f',
+    b'g',
+    b'h',
+    b'i',
+    b'j',
+    b'k',
+    b'm',
+    b'n',
+    b'o',
+    b'p',
+    b'q',
+    b'r',
+    b's',
+    b't',
+    b'u',
+    b'v',
+    b'w',
+    b'x',
+    b'y',
+    b'z',
+    b'A',
+    b'B',
+    b'C',
+    b'D',
+    b'E',
+    b'F',
+    b'G',
+    b'H',
+    b'J',
+    b'K',
+    b'L',
+    b'M',
+    b'N',
+    b'P',
+    b'Q',
+    b'R',
+    b'S',
+    b'T',
+    b'U',
+    b'V',
+    b'W',
+    b'X',
+    b'Y',
+    b'Z',
+]
+
+const BITCOIN_DECODE: Inline[u8, 256] = make_decode_lut(BITCOIN_BYTES)
+
+const FLICKR_DECODE: Inline[u8, 256] = make_decode_lut(FLICKR_BYTES)
+
+fn make_decode_lut(lut: Inline[u8, 58]) -> Inline[u8, 256] noalloc {
+    let mut table: Inline[u8, 256] = [255; 256]
+    for i in 0u8 .. 58 {
+        table[lut[i]] = i
     }
+    table
 }
 
-fn accumulate(mut digits: Bytes, radix: u64, base: u64, digit: u64) {
-    let mut carry = digit
-    for i in 0u64 .. list.len(digits) {
-        let old: u64 = int.widen(digits[i])
-        carry += old * radix
-        digits[i] = int.narrow(carry % base)
-        carry /= base
-    }
-    while carry > 0 {
-        list.push(mut digits, int.narrow(carry % base))
-        carry /= base
-    }
+fn write_5_digits(mut out: Bytes, dst: u64, lut: Inline[u8, 58], x: u32) noalloc {
+    let q1 = x / 58
+    let d4 = x - q1 * 58
+    let q2 = q1 / 58
+    let d3 = q1 - q2 * 58
+    let q3 = q2 / 58
+    let d2 = q2 - q3 * 58
+    let d0 = q3 / 58
+    let d1 = q3 - d0 * 58
+    let w: u32 = int.widen(lut[int.widen(d0)])
+        | (int.widen(lut[int.widen(d1)]) << 8)
+        | (int.widen(lut[int.widen(d2)]) << 16)
+        | (int.widen(lut[int.widen(d3)]) << 24)
+    list.set_word_le(mut out, dst, w)
+    out[dst + 4] = lut[int.widen(d4)]
 }
 
-pub fn encode(data: Bytes, kind: Alphabet) -> String {
-    let table = alphabet(kind)
-    let mut digits: Bytes = list.new()
-    let mut zeros = 0u64
-    for b in data {
-        if list.len(digits) == 0 && b == 0 {
-            zeros += 1
-        } else {
-            accumulate(mut digits, 256, 58, int.widen(b))
-        }
+fn emit_limbs_to_string(
+    limbs: List[u64],
+    limb_len: u64,
+    zeros: u64,
+    lut: Inline[u8, 58],
+) -> String {
+    let mut top_buf: Inline[u8, 10] = [0; 10]
+    let mut v = limbs[limb_len - 1]
+    let mut start = 10u64
+    while v > 0 {
+        let q = v / 58
+        start -= 1
+        top_buf[start] = lut[v - q * 58]
+        v = q
     }
-    let mut out = list.filled(zeros, b'1')
-    for i in 0u64 .. list.len(digits) {
-        let d = digits[list.len(digits) - 1 - i]
-        list.push(mut out, table[int.widen(d)])
+    let top_len = 10 - start
+    let out_len = zeros + top_len + (limb_len - 1) * 10
+    let mut out: Bytes = list.with_capacity(out_len)
+    list.fill(mut out, out_len, b'1')
+    let mut dst = zeros
+    for k in start .. 10 {
+        out[dst] = top_buf[k]
+        dst += 1
+    }
+    let mut idx = limb_len - 1
+    while idx > 0 {
+        idx -= 1
+        let limb = limbs[idx]
+        let hi = limb / BASE58_5
+        let lo = limb - hi * BASE58_5
+        write_5_digits(mut out, dst, lut, int.truncate(hi))
+        write_5_digits(mut out, dst + 5, lut, int.truncate(lo))
+        dst += 10
     }
     result.unwrap(string.from_utf8(take out))
 }
 
-pub fn decode(text: String, kind: Alphabet) -> Result[Bytes, Error] {
-    let table = alphabet(kind)
-    let mut digits: Bytes = list.new()
+fn encode_small(data: Bytes, zeros: u64, n: u64, lut: Inline[u8, 58]) -> String {
+    let mut limbs: Inline[u64, 24] = [0; 24]
+    let mut limb_len = 0u64
+    let mut pos = zeros
+    while pos + 8 <= n {
+        let mut carry: u64 = list.word_be(data, pos)
+        for i in 0u64 .. limb_len {
+            let hi = limbs[i]
+            let u1 = (hi << 5) | (carry >> 59)
+            let u0 = carry << 5
+            let (prod_hi, prod_lo) = int.mul_wide(BASE58_10_RECIP, u1)
+            let q0 = int.wrapping_add(prod_lo, u0)
+            let c: u64 = if q0 < prod_lo {
+                1u64
+            } else {
+                0u64
+            }
+            let q1_0 = int.wrapping_add(int.wrapping_add(int.wrapping_add(prod_hi, u1), c), 1u64)
+            let r0 = int.wrapping_sub(u0, int.wrapping_mul(q1_0, BASE58_10_NORM))
+            let b1: u64 = if r0 > q0 {
+                1u64
+            } else {
+                0u64
+            }
+            let m1 = int.wrapping_sub(0u64, b1)
+            let q1_1 = int.wrapping_sub(q1_0, b1)
+            let r1 = int.wrapping_add(r0, BASE58_10_NORM & m1)
+            let b2: u64 = if r1 >= BASE58_10_NORM {
+                1u64
+            } else {
+                0u64
+            }
+            let m2 = int.wrapping_sub(0u64, b2)
+            carry = int.wrapping_add(q1_1, b2)
+            limbs[i] = int.wrapping_sub(r1, BASE58_10_NORM & m2) >> 5
+        }
+        while carry != 0 {
+            let q = carry / BASE58_10
+            limbs[limb_len] = carry - q * BASE58_10
+            limb_len += 1
+            carry = q
+        }
+        pos += 8
+    }
+    if pos < n {
+        let rem = n - pos
+        let mut carry = 0u64
+        while pos < n {
+            carry = (carry << 8) | int.widen(data[pos])
+            pos += 1
+        }
+        let shift = rem * 8
+        let inv_shift = 64 - shift
+        for i in 0u64 .. limb_len {
+            let x = limbs[i]
+            let hi = x >> inv_shift
+            let lo = (x << shift) | carry
+            let u1 = (hi << 5) | (lo >> 59)
+            let u0 = lo << 5
+            let (prod_hi, prod_lo) = int.mul_wide(BASE58_10_RECIP, u1)
+            let q0 = int.wrapping_add(prod_lo, u0)
+            let c: u64 = if q0 < prod_lo {
+                1u64
+            } else {
+                0u64
+            }
+            let q1_0 = int.wrapping_add(int.wrapping_add(int.wrapping_add(prod_hi, u1), c), 1u64)
+            let r0 = int.wrapping_sub(u0, int.wrapping_mul(q1_0, BASE58_10_NORM))
+            let b1: u64 = if r0 > q0 {
+                1u64
+            } else {
+                0u64
+            }
+            let m1 = int.wrapping_sub(0u64, b1)
+            let q1_1 = int.wrapping_sub(q1_0, b1)
+            let r1 = int.wrapping_add(r0, BASE58_10_NORM & m1)
+            let b2: u64 = if r1 >= BASE58_10_NORM {
+                1u64
+            } else {
+                0u64
+            }
+            let m2 = int.wrapping_sub(0u64, b2)
+            carry = int.wrapping_add(q1_1, b2)
+            limbs[i] = int.wrapping_sub(r1, BASE58_10_NORM & m2) >> 5
+        }
+        if carry != 0 {
+            limbs[limb_len] = carry
+            limb_len += 1
+        }
+    }
+    emit_limbs_to_string(inline.as_list(limbs), limb_len, zeros, lut)
+}
+
+fn encode_large(data: Bytes, zeros: u64, n: u64, lut: Inline[u8, 58]) -> String {
+    let rem_bytes = n - zeros
+    let mut limbs: List[u64] = list.with_capacity((rem_bytes * 138) / 1000 + 4)
+    let mut pos = zeros
+    while pos + 8 <= n {
+        let mut carry: u64 = list.word_be(data, pos)
+        for i in 0u64 .. list.len(limbs) {
+            let hi = limbs[i]
+            let u1 = (hi << 5) | (carry >> 59)
+            let u0 = carry << 5
+            let (prod_hi, prod_lo) = int.mul_wide(BASE58_10_RECIP, u1)
+            let q0 = int.wrapping_add(prod_lo, u0)
+            let c: u64 = if q0 < prod_lo {
+                1u64
+            } else {
+                0u64
+            }
+            let q1_0 = int.wrapping_add(int.wrapping_add(int.wrapping_add(prod_hi, u1), c), 1u64)
+            let r0 = int.wrapping_sub(u0, int.wrapping_mul(q1_0, BASE58_10_NORM))
+            let b1: u64 = if r0 > q0 {
+                1u64
+            } else {
+                0u64
+            }
+            let m1 = int.wrapping_sub(0u64, b1)
+            let q1_1 = int.wrapping_sub(q1_0, b1)
+            let r1 = int.wrapping_add(r0, BASE58_10_NORM & m1)
+            let b2: u64 = if r1 >= BASE58_10_NORM {
+                1u64
+            } else {
+                0u64
+            }
+            let m2 = int.wrapping_sub(0u64, b2)
+            carry = int.wrapping_add(q1_1, b2)
+            limbs[i] = int.wrapping_sub(r1, BASE58_10_NORM & m2) >> 5
+        }
+        while carry != 0 {
+            let q = carry / BASE58_10
+            list.push(mut limbs, carry - q * BASE58_10)
+            carry = q
+        }
+        pos += 8
+    }
+    if pos < n {
+        let rem = n - pos
+        let mut carry = 0u64
+        while pos < n {
+            carry = (carry << 8) | int.widen(data[pos])
+            pos += 1
+        }
+        let shift = rem * 8
+        let inv_shift = 64 - shift
+        for i in 0u64 .. list.len(limbs) {
+            let x = limbs[i]
+            let hi = x >> inv_shift
+            let lo = (x << shift) | carry
+            let u1 = (hi << 5) | (lo >> 59)
+            let u0 = lo << 5
+            let (prod_hi, prod_lo) = int.mul_wide(BASE58_10_RECIP, u1)
+            let q0 = int.wrapping_add(prod_lo, u0)
+            let c: u64 = if q0 < prod_lo {
+                1u64
+            } else {
+                0u64
+            }
+            let q1_0 = int.wrapping_add(int.wrapping_add(int.wrapping_add(prod_hi, u1), c), 1u64)
+            let r0 = int.wrapping_sub(u0, int.wrapping_mul(q1_0, BASE58_10_NORM))
+            let b1: u64 = if r0 > q0 {
+                1u64
+            } else {
+                0u64
+            }
+            let m1 = int.wrapping_sub(0u64, b1)
+            let q1_1 = int.wrapping_sub(q1_0, b1)
+            let r1 = int.wrapping_add(r0, BASE58_10_NORM & m1)
+            let b2: u64 = if r1 >= BASE58_10_NORM {
+                1u64
+            } else {
+                0u64
+            }
+            let m2 = int.wrapping_sub(0u64, b2)
+            carry = int.wrapping_add(q1_1, b2)
+            limbs[i] = int.wrapping_sub(r1, BASE58_10_NORM & m2) >> 5
+        }
+        if carry != 0 {
+            list.push(mut limbs, carry)
+        }
+    }
+    let limb_len = list.len(limbs)
+    emit_limbs_to_string(limbs, limb_len, zeros, lut)
+}
+
+pub fn encode(data: Bytes, kind: Alphabet) -> String {
+    let n = list.len(data)
     let mut zeros = 0u64
-    for b in string.as_bytes(text) {
-        let Some(d) = list.find_byte(table, 0, 58, b) else {
+    while zeros < n && data[zeros] == 0 {
+        zeros += 1
+    }
+    if zeros == n {
+        let mut out = string.with_capacity(zeros)
+        string.push_fill(mut out, '1', zeros)
+        return take out
+    }
+    let lut = match kind {
+        Bitcoin => BITCOIN_BYTES,
+        Flickr => FLICKR_BYTES,
+    }
+    if n - zeros <= 160 {
+        encode_small(data, zeros, n, lut)
+    } else {
+        encode_large(data, zeros, n, lut)
+    }
+}
+
+fn emit_limbs_to_bytes(limbs: List[u64], limb_len: u64, zeros: u64) -> Bytes {
+    let top = limbs[limb_len - 1]
+    let top_bits: u64 = 64 - int.widen(int.leading_zeros(top))
+    let top_bytes = (top_bits + 7) / 8
+    let out_len = zeros + (limb_len - 1) * 8 + top_bytes
+    let mut out: Bytes = list.with_capacity(out_len)
+    list.fill(mut out, out_len, 0)
+    let mut dst = zeros
+    let mut k = top_bytes
+    while k > 0 {
+        k -= 1
+        out[dst] = int.truncate(top >> (k * 8))
+        dst += 1
+    }
+    let mut idx = limb_len - 1
+    while idx > 0 {
+        idx -= 1
+        list.set_word_be(mut out, dst, limbs[idx])
+        dst += 8
+    }
+    take out
+}
+
+fn decode_small(raw: Bytes, zeros: u64, n: u64, lut: Inline[u8, 256]) -> Result[Bytes, Error] {
+    let mut limbs: Inline[u64, 24] = [0; 24]
+    let mut limb_len = 0u64
+    let mut pos = zeros
+    while pos + 10 <= n {
+        let d0 = lut[raw[pos]]
+        let d1 = lut[raw[pos + 1]]
+        let d2 = lut[raw[pos + 2]]
+        let d3 = lut[raw[pos + 3]]
+        let d4 = lut[raw[pos + 4]]
+        let d5 = lut[raw[pos + 5]]
+        let d6 = lut[raw[pos + 6]]
+        let d7 = lut[raw[pos + 7]]
+        let d8 = lut[raw[pos + 8]]
+        let d9 = lut[raw[pos + 9]]
+        if ((d0 | d1 | d2 | d3 | d4) | (d5 | d6 | d7 | d8 | d9)) >= 64 {
             return Error(InvalidDigit())
         }
-        if list.len(digits) == 0 && d == 0 {
-            zeros += 1
-        } else {
-            accumulate(mut digits, 58, 256, d)
+        let hi5: u64 = (
+            ((int.widen(d0) * 58 + int.widen(d1)) * 58 + int.widen(d2)) * 58 + int.widen(d3)
+        )
+            * 58
+            + int.widen(d4)
+        let lo5: u64 = (
+            ((int.widen(d5) * 58 + int.widen(d6)) * 58 + int.widen(d7)) * 58 + int.widen(d8)
+        )
+            * 58
+            + int.widen(d9)
+        let mut carry = hi5 * BASE58_5 + lo5
+        for i in 0u64 .. limb_len {
+            let (hi, lo) = int.mul_wide(limbs[i], BASE58_10)
+            let sum = int.wrapping_add(lo, carry)
+            limbs[i] = sum
+            carry = int.wrapping_add(
+                hi,
+                if sum < lo {
+                    1u64
+                } else {
+                    0u64
+                },
+            )
+        }
+        if carry != 0 {
+            limbs[limb_len] = carry
+            limb_len += 1
+        }
+        pos += 10
+    }
+    if pos < n {
+        let rem = n - pos
+        let mut carry = 0u64
+        while pos < n {
+            let d = lut[raw[pos]]
+            if d >= 64 {
+                return Error(InvalidDigit())
+            }
+            carry = carry * 58 + int.widen(d)
+            pos += 1
+        }
+        let mult = POW58[rem]
+        for i in 0u64 .. limb_len {
+            let (hi, lo) = int.mul_wide(limbs[i], mult)
+            let sum = int.wrapping_add(lo, carry)
+            limbs[i] = sum
+            carry = int.wrapping_add(
+                hi,
+                if sum < lo {
+                    1u64
+                } else {
+                    0u64
+                },
+            )
+        }
+        if carry != 0 {
+            limbs[limb_len] = carry
+            limb_len += 1
         }
     }
-    for _ in 0u64 .. zeros {
-        list.push(mut digits, 0)
+    Ok(emit_limbs_to_bytes(inline.as_list(limbs), limb_len, zeros))
+}
+
+fn decode_large(raw: Bytes, zeros: u64, n: u64, lut: Inline[u8, 256]) -> Result[Bytes, Error] {
+    let rem_chars = n - zeros
+    let mut limbs: List[u64] = list.with_capacity((rem_chars * 74) / 800 + 4)
+    let mut pos = zeros
+    while pos + 10 <= n {
+        let d0 = lut[raw[pos]]
+        let d1 = lut[raw[pos + 1]]
+        let d2 = lut[raw[pos + 2]]
+        let d3 = lut[raw[pos + 3]]
+        let d4 = lut[raw[pos + 4]]
+        let d5 = lut[raw[pos + 5]]
+        let d6 = lut[raw[pos + 6]]
+        let d7 = lut[raw[pos + 7]]
+        let d8 = lut[raw[pos + 8]]
+        let d9 = lut[raw[pos + 9]]
+        if ((d0 | d1 | d2 | d3 | d4) | (d5 | d6 | d7 | d8 | d9)) >= 64 {
+            return Error(InvalidDigit())
+        }
+        let hi5: u64 = (
+            ((int.widen(d0) * 58 + int.widen(d1)) * 58 + int.widen(d2)) * 58 + int.widen(d3)
+        )
+            * 58
+            + int.widen(d4)
+        let lo5: u64 = (
+            ((int.widen(d5) * 58 + int.widen(d6)) * 58 + int.widen(d7)) * 58 + int.widen(d8)
+        )
+            * 58
+            + int.widen(d9)
+        let mut carry = hi5 * BASE58_5 + lo5
+        for i in 0u64 .. list.len(limbs) {
+            let (hi, lo) = int.mul_wide(limbs[i], BASE58_10)
+            let sum = int.wrapping_add(lo, carry)
+            limbs[i] = sum
+            carry = int.wrapping_add(
+                hi,
+                if sum < lo {
+                    1u64
+                } else {
+                    0u64
+                },
+            )
+        }
+        if carry != 0 {
+            list.push(mut limbs, carry)
+        }
+        pos += 10
     }
-    list.reverse(mut digits)
-    Ok(take digits)
+    if pos < n {
+        let rem = n - pos
+        let mut carry = 0u64
+        while pos < n {
+            let d = lut[raw[pos]]
+            if d >= 64 {
+                return Error(InvalidDigit())
+            }
+            carry = carry * 58 + int.widen(d)
+            pos += 1
+        }
+        let mult = POW58[rem]
+        for i in 0u64 .. list.len(limbs) {
+            let (hi, lo) = int.mul_wide(limbs[i], mult)
+            let sum = int.wrapping_add(lo, carry)
+            limbs[i] = sum
+            carry = int.wrapping_add(
+                hi,
+                if sum < lo {
+                    1u64
+                } else {
+                    0u64
+                },
+            )
+        }
+        if carry != 0 {
+            list.push(mut limbs, carry)
+        }
+    }
+    let limb_len = list.len(limbs)
+    Ok(emit_limbs_to_bytes(limbs, limb_len, zeros))
+}
+
+pub fn decode(text: String, kind: Alphabet) -> Result[Bytes, Error] {
+    let raw = string.as_bytes(text)
+    let n = list.len(raw)
+    let mut zeros = 0u64
+    while zeros < n && raw[zeros] == b'1' {
+        zeros += 1
+    }
+    if zeros == n {
+        return Ok(list.filled(zeros, 0u8))
+    }
+    let lut = match kind {
+        Bitcoin => BITCOIN_DECODE,
+        Flickr => FLICKR_DECODE,
+    }
+    if n - zeros <= 240 {
+        decode_small(raw, zeros, n, lut)
+    } else {
+        decode_large(raw, zeros, n, lut)
+    }
 }

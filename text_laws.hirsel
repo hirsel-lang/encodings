@@ -860,3 +860,402 @@ fn text_cpython_incremental_errors_and_bad_bom() -> Result[(), ()] {
     }
     Ok(())
 }
+
+fn ref_decode_utf16(data: Bytes, le: bool) -> (String, Result[(), text.Error]) {
+    let mut out = string.new()
+    let n = list.len(data)
+    let mut i = 0u64
+    let mut high = 0u16
+    let mut high_off = 0u64
+    while i + 1 < n {
+        let b0: u16 = int.widen(data[i])
+        let b1: u16 = int.widen(data[i + 1])
+        let unit: u16 = if le {
+            b0 | (b1 << 8)
+        } else {
+            (b0 << 8) | b1
+        }
+        if high != 0 {
+            if unit >= 0xDC00 && unit <= 0xDFFF {
+                let cp: u32 = 0x10000
+                    + (
+                        (int.widen::[u16, u32](high - 0xD800) << 10)
+                            | int.widen::[u16, u32](unit - 0xDC00)
+                    )
+                string.push_char(mut out, option.unwrap(char.from_u32(cp)))
+                high = 0
+            } else {
+                return (
+                    take out,
+                    Error(text.Error(kind: text.LoneSurrogate, offset: high_off, len: 2)),
+                )
+            }
+        } else if unit < 0xD800 || unit > 0xDFFF {
+            string.push_char(mut out, option.unwrap(char.from_u32(int.widen(unit))))
+        } else if unit <= 0xDBFF {
+            high = unit
+            high_off = i
+        } else {
+            return (take out, Error(text.Error(kind: text.LoneSurrogate, offset: i, len: 2)))
+        }
+        i += 2
+    }
+    let rem = n - i
+    if high != 0 {
+        return (take out, Error(text.Error(kind: text.Truncated, offset: high_off, len: 2 + rem)))
+    }
+    if rem > 0 {
+        return (take out, Error(text.Error(kind: text.Truncated, offset: i, len: rem)))
+    }
+    (take out, Ok(()))
+}
+
+fn ref_decode_utf32(data: Bytes, le: bool) -> (String, Result[(), text.Error]) {
+    let mut out = string.new()
+    let n = list.len(data)
+    let mut i = 0u64
+    while i + 3 < n {
+        let cp: u32 = if le {
+            list.word_le(data, i)
+        } else {
+            list.word_be(data, i)
+        }
+        if cp >= 0xD800 && cp <= 0xDFFF {
+            return (take out, Error(text.Error(kind: text.LoneSurrogate, offset: i, len: 4)))
+        }
+        if cp > 0x10FFFF {
+            return (take out, Error(text.Error(kind: text.InvalidByte, offset: i, len: 4)))
+        }
+        string.push_char(mut out, option.unwrap(char.from_u32(cp)))
+        i += 4
+    }
+    if i < n {
+        return (take out, Error(text.Error(kind: text.Truncated, offset: i, len: n - i)))
+    }
+    (take out, Ok(()))
+}
+
+fn ref_decode_single_byte(data: Bytes, cp1252: bool) -> (String, Result[(), text.Error]) {
+    let table: Inline[
+        u32,
+        32,
+    ] = [
+        0x20AC,
+        0,
+        0x201A,
+        0x0192,
+        0x201E,
+        0x2026,
+        0x2020,
+        0x2021,
+        0x02C6,
+        0x2030,
+        0x0160,
+        0x2039,
+        0x0152,
+        0,
+        0x017D,
+        0,
+        0,
+        0x2018,
+        0x2019,
+        0x201C,
+        0x201D,
+        0x2022,
+        0x2013,
+        0x2014,
+        0x02DC,
+        0x2122,
+        0x0161,
+        0x203A,
+        0x0153,
+        0,
+        0x017E,
+        0x0178,
+    ]
+    let mut out = string.new()
+    for i in 0u64 .. list.len(data) {
+        let b = data[i]
+        let cp: u32 = if cp1252 && b >= 0x80 && b < 0xA0 {
+            let mapped = table[int.widen(b - 0x80)]
+            if mapped == 0 {
+                return (take out, Error(text.Error(kind: text.InvalidByte, offset: i, len: 1)))
+            }
+            mapped
+        } else {
+            int.widen(b)
+        }
+        string.push_char(mut out, option.unwrap(char.from_u32(cp)))
+    }
+    (take out, Ok(()))
+}
+
+fn make_mixed_text(len: u64, mode: u64) -> String {
+    let mut s = string.with_capacity(len * 4)
+    let mut state = (len + 1) * 2654435761 ^ (mode * 97)
+    for k in 0u64 .. len {
+        state = int.wrapping_add(int.wrapping_mul(state, 6364136223846793005), 1442695040888963407)
+        let r = state >> 56
+        if mode == 0 {
+            let c = option.unwrap(char.from_u32(int.truncate(r & 0x7f)))
+            string.push_char(mut s, c)
+        } else {
+            let pick = (r + k) % 10
+            if pick < 5 {
+                let c = option.unwrap(char.from_u32(int.truncate(32 + (r % 95))))
+                string.push_char(mut s, c)
+            } else if pick < 7 {
+                let c = option.unwrap(char.from_u32(0x0080 + int.truncate(r) * 7))
+                string.push_char(mut s, c)
+            } else if pick < 9 {
+                let c = option.unwrap(char.from_u32(0x2000 + int.truncate(r) * 37))
+                string.push_char(mut s, c)
+            } else {
+                let c = option.unwrap(char.from_u32(0x10000 + int.truncate(r) * 257))
+                string.push_char(mut s, c)
+            }
+        }
+    }
+    take s
+}
+
+fn check_utf16_with_prefix_on_err(data: Bytes, le: bool) {
+    let enc = if le {
+        text.Utf16Le
+    } else {
+        text.Utf16Be
+    }
+    let (want_out, want_res) = ref_decode_utf16(data, le)
+    let mut d = text.with_encoding(enc)
+    let mut out = string.new()
+    let r = match text.feed(mut d, data, mut out) {
+        Ok(()) => text.finish(mut d, mut out),
+        Error(e) => Error(e),
+    }
+    assert(r == want_res)
+    assert(out == want_out)
+}
+
+fn check_utf32_with_prefix_on_err(data: Bytes, le: bool) {
+    let enc = if le {
+        text.Utf32Le
+    } else {
+        text.Utf32Be
+    }
+    let (want_out, want_res) = ref_decode_utf32(data, le)
+    let mut d = text.with_encoding(enc)
+    let mut out = string.new()
+    let r = match text.feed(mut d, data, mut out) {
+        Ok(()) => text.finish(mut d, mut out),
+        Error(e) => Error(e),
+    }
+    assert(r == want_res)
+    assert(out == want_out)
+}
+
+fn check_sb_with_prefix_on_err(data: Bytes, cp1252: bool) {
+    let enc = if cp1252 {
+        text.Windows1252
+    } else {
+        text.Latin1
+    }
+    let (want_out, want_res) = ref_decode_single_byte(data, cp1252)
+    let mut d = text.with_encoding(enc)
+    let mut out = string.new()
+    let r = match text.feed(mut d, data, mut out) {
+        Ok(()) => text.finish(mut d, mut out),
+        Error(e) => Error(e),
+    }
+    assert(r == want_res)
+    assert(out == want_out)
+}
+
+@test
+fn text_differential_oracle_all_encodings_and_lengths() -> Result[(), ()] {
+    for n in 0u64 .. 301 {
+        let ascii = make_mixed_text(n, 0)
+        let mixed = make_mixed_text(n, 1)
+        for sample in [ascii, mixed] {
+            let u16le = encode_utf16(sample, true, false)
+            let u16be = encode_utf16(sample, false, false)
+            let u32le = encode_utf32(sample, true, false)
+            let u32be = encode_utf32(sample, false, false)
+            assert(text.decode_as(u16le, text.Utf16Le) == Ok(string.from(sample)))
+            assert(text.decode_as(u16be, text.Utf16Be) == Ok(string.from(sample)))
+            assert(text.decode_as(u32le, text.Utf32Le) == Ok(string.from(sample)))
+            assert(text.decode_as(u32be, text.Utf32Be) == Ok(string.from(sample)))
+            if n <= 40 || n == 127 || n == 128 || n == 255 || n == 256 || n == 300 {
+                assert(
+                    text.decode(encode_utf16(sample, true, true))
+                        == Ok(text.Decoded(
+                            text: string.from(sample),
+                            encoding: text.Utf16Le,
+                            bom_len: 2,
+                        )),
+                )
+                assert(
+                    text.decode(encode_utf16(sample, false, true))
+                        == Ok(text.Decoded(
+                            text: string.from(sample),
+                            encoding: text.Utf16Be,
+                            bom_len: 2,
+                        )),
+                )
+                assert(
+                    text.decode(encode_utf32(sample, true, true))
+                        == Ok(text.Decoded(
+                            text: string.from(sample),
+                            encoding: text.Utf32Le,
+                            bom_len: 4,
+                        )),
+                )
+                assert(
+                    text.decode(encode_utf32(sample, false, true))
+                        == Ok(text.Decoded(
+                            text: string.from(sample),
+                            encoding: text.Utf32Be,
+                            bom_len: 4,
+                        )),
+                )
+                for step in [3u64, 17u64, 63u64] {
+                    assert(stream_as(u16le, text.Utf16Le, step) == Ok(string.from(sample)))
+                    assert(stream_as(u16be, text.Utf16Be, step) == Ok(string.from(sample)))
+                    assert(stream_as(u32le, text.Utf32Le, step) == Ok(string.from(sample)))
+                    assert(stream_as(u32be, text.Utf32Be, step) == Ok(string.from(sample)))
+                }
+            }
+        }
+    }
+
+    for n in [
+        506u64,
+        507u64,
+        508u64,
+        509u64,
+        510u64,
+        511u64,
+        512u64,
+        513u64,
+        514u64,
+        600u64,
+        1025u64,
+        2044u64,
+        2047u64,
+        2048u64,
+        2049u64,
+        2052u64,
+    ] {
+        let s_ascii = make_mixed_text(n, 0)
+        let s_mixed = make_mixed_text(n, 1)
+        for sample in [s_ascii, s_mixed] {
+            let u16le = encode_utf16(sample, true, false)
+            let u16be = encode_utf16(sample, false, false)
+            let u32le = encode_utf32(sample, true, false)
+            let u32be = encode_utf32(sample, false, false)
+            assert(text.decode_as(u16le, text.Utf16Le) == Ok(string.from(sample)))
+            assert(text.decode_as(u16be, text.Utf16Be) == Ok(string.from(sample)))
+            assert(text.decode_as(u32le, text.Utf32Le) == Ok(string.from(sample)))
+            assert(text.decode_as(u32be, text.Utf32Be) == Ok(string.from(sample)))
+            for step in [7u64, 509u64, 512u64, 513u64] {
+                assert(stream_as(u16le, text.Utf16Le, step) == Ok(string.from(sample)))
+                assert(stream_as(u16be, text.Utf16Be, step) == Ok(string.from(sample)))
+                assert(stream_as(u32le, text.Utf32Le, step) == Ok(string.from(sample)))
+                assert(stream_as(u32be, text.Utf32Be, step) == Ok(string.from(sample)))
+            }
+        }
+    }
+
+    for prefix_units in [
+        0u64,
+        1u64,
+        3u64,
+        4u64,
+        15u64,
+        16u64,
+        17u64,
+        250u64,
+        255u64,
+        256u64,
+        257u64,
+        508u64,
+        512u64,
+    ] {
+        let base_str = make_mixed_text(prefix_units, 0)
+        for bad_unit in [0xD800u16, 0xDBFFu16, 0xDC00u16, 0xDFFFu16] {
+            for le in [true, false] {
+                let mut b = encode_utf16(base_str, le, false)
+                if le {
+                    list.push(mut b, int.truncate(bad_unit & 0xFF))
+                    list.push(mut b, int.truncate(bad_unit >> 8))
+                    list.append(mut b, b"A\x00")
+                } else {
+                    list.push(mut b, int.truncate(bad_unit >> 8))
+                    list.push(mut b, int.truncate(bad_unit & 0xFF))
+                    list.append(mut b, b"\x00A")
+                }
+                check_utf16_with_prefix_on_err(b, le)
+            }
+        }
+        for bad_cp in [0xD800u32, 0xDFFFu32, 0x110000u32, 0xFFFFFFFFu32] {
+            for le in [true, false] {
+                let mut b = encode_utf32(base_str, le, false)
+                if le {
+                    list.put_word_le(mut b, bad_cp)
+                } else {
+                    list.put_word_be(mut b, bad_cp)
+                }
+                check_utf32_with_prefix_on_err(b, le)
+            }
+        }
+    }
+
+    for n in 0u64 .. 301 {
+        let mut raw_l1: Bytes = list.with_capacity(n)
+        let mut raw_cp: Bytes = list.with_capacity(n)
+        for k in 0u64 .. n {
+            let b: u8 = int.truncate((k * 37 + n * 13) & 255)
+            list.push(mut raw_l1, b)
+            let safe_cp = if b == 0x81 || b == 0x8D || b == 0x8F || b == 0x90 || b == 0x9D {
+                0x80u8
+            } else {
+                b
+            }
+            list.push(mut raw_cp, safe_cp)
+        }
+        let (want_l1, _) = ref_decode_single_byte(raw_l1, false)
+        assert(text.decode_as(raw_l1, text.Latin1) == Ok(string.from(want_l1)))
+        let (want_cp, _) = ref_decode_single_byte(raw_cp, true)
+        assert(text.decode_as(raw_cp, text.Windows1252) == Ok(string.from(want_cp)))
+        if n == 127 || n == 128 || n == 255 || n == 300 {
+            assert(stream_as(raw_l1, text.Latin1, 17) == Ok(want_l1))
+            assert(stream_as(raw_cp, text.Windows1252, 17) == Ok(want_cp))
+        }
+    }
+
+    for prefix_len in [
+        0u64,
+        1u64,
+        7u64,
+        8u64,
+        127u64,
+        128u64,
+        129u64,
+        507u64,
+        508u64,
+        511u64,
+        512u64,
+        600u64,
+    ] {
+        for undef in [0x81u8, 0x8Du8, 0x8Fu8, 0x90u8, 0x9Du8] {
+            let mut data: Bytes = list.filled(prefix_len, b'a')
+            list.push(mut data, undef)
+            list.append(mut data, b"tail")
+            check_sb_with_prefix_on_err(data, true)
+        }
+        let mut l1: Bytes = list.filled(prefix_len, b'x')
+        list.append(mut l1, b"\xe9\xff\x80")
+        check_sb_with_prefix_on_err(l1, false)
+    }
+
+    Ok(())
+}

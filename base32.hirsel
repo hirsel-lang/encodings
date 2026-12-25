@@ -6,16 +6,173 @@ pub type Padding: key + send = Padded | Unpadded
 
 pub type Error: key + send = InvalidDigit | InvalidLength | InvalidPadding | NonCanonical
 
-fn alphabet(kind: Alphabet) -> Bytes {
-    match kind {
-        Standard => b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
-        Hex => b"0123456789ABCDEFGHIJKLMNOPQRSTUV",
+const STANDARD_ENCODE: Inline[
+    u8,
+    32,
+] = [
+    b'A',
+    b'B',
+    b'C',
+    b'D',
+    b'E',
+    b'F',
+    b'G',
+    b'H',
+    b'I',
+    b'J',
+    b'K',
+    b'L',
+    b'M',
+    b'N',
+    b'O',
+    b'P',
+    b'Q',
+    b'R',
+    b'S',
+    b'T',
+    b'U',
+    b'V',
+    b'W',
+    b'X',
+    b'Y',
+    b'Z',
+    b'2',
+    b'3',
+    b'4',
+    b'5',
+    b'6',
+    b'7',
+]
+
+const HEX_ENCODE: Inline[
+    u8,
+    32,
+] = [
+    b'0',
+    b'1',
+    b'2',
+    b'3',
+    b'4',
+    b'5',
+    b'6',
+    b'7',
+    b'8',
+    b'9',
+    b'A',
+    b'B',
+    b'C',
+    b'D',
+    b'E',
+    b'F',
+    b'G',
+    b'H',
+    b'I',
+    b'J',
+    b'K',
+    b'L',
+    b'M',
+    b'N',
+    b'O',
+    b'P',
+    b'Q',
+    b'R',
+    b'S',
+    b'T',
+    b'U',
+    b'V',
+]
+
+const CROCKFORD_ENCODE: Inline[
+    u8,
+    32,
+] = [
+    b'0',
+    b'1',
+    b'2',
+    b'3',
+    b'4',
+    b'5',
+    b'6',
+    b'7',
+    b'8',
+    b'9',
+    b'A',
+    b'B',
+    b'C',
+    b'D',
+    b'E',
+    b'F',
+    b'G',
+    b'H',
+    b'J',
+    b'K',
+    b'M',
+    b'N',
+    b'P',
+    b'Q',
+    b'R',
+    b'S',
+    b'T',
+    b'V',
+    b'W',
+    b'X',
+    b'Y',
+    b'Z',
+]
+
+const STANDARD_DECODE: Inline[u8, 256] = standard_decode_lut()
+
+const HEX_DECODE: Inline[u8, 256] = hex_decode_lut()
+
+const CROCKFORD_DECODE: Inline[u8, 256] = crockford_decode_lut()
+
+fn standard_decode_lut() -> Inline[u8, 256] noalloc {
+    let mut table: Inline[u8, 256] = [255; 256]
+    for i in 0u8 .. 26 {
+        table[b'A' + i] = i
     }
+    for i in 0u8 .. 6 {
+        table[b'2' + i] = 26 + i
+    }
+    table
 }
 
-// Only unconsumed bits survive each iteration. At most twelve bits are live.
+fn hex_decode_lut() -> Inline[u8, 256] noalloc {
+    let mut table: Inline[u8, 256] = [255; 256]
+    for i in 0u8 .. 10 {
+        table[b'0' + i] = i
+    }
+    for i in 0u8 .. 22 {
+        table[b'A' + i] = 10 + i
+    }
+    table
+}
+
+fn crockford_decode_lut() -> Inline[u8, 256] noalloc {
+    let mut table: Inline[u8, 256] = [255; 256]
+    for i in 0u8 .. 32 {
+        let b = CROCKFORD_ENCODE[i]
+        table[b] = i
+        if b >= b'A' && b <= b'Z' {
+            table[b + 32] = i
+        }
+    }
+    table[b'O'] = 0
+    table[b'o'] = 0
+    table[b'I'] = 1
+    table[b'i'] = 1
+    table[b'L'] = 1
+    table[b'l'] = 1
+    table
+}
+
 pkg fn regroup(data: Bytes, src: u64, dst: u64, pad: bool) -> Result[Bytes, Error] {
-    let mut out: Bytes = list.new()
+    let cap = if dst == 0 {
+        0u64
+    } else {
+        (list.len(data) * src + dst - 1) / dst
+    }
+    let mut out: Bytes = list.with_capacity(cap)
     let mut bits = 0u64
     let mut acc = 0u64
     for byte in data {
@@ -41,85 +198,286 @@ pkg fn regroup(data: Bytes, src: u64, dst: u64, pad: bool) -> Result[Bytes, Erro
     Ok(take out)
 }
 
-fn render(data: Bytes, digits: Bytes, padding: Padding) -> String {
-    let mut out = result.unwrap(regroup(data, 8, 5, true))
-    for i in 0u64 .. list.len(out) {
-        let v = out[i]
-        out[i] = digits[int.widen(v)]
+fn encode_with(data: Bytes, lut: Inline[u8, 32], padding: Padding) -> String {
+    let n = list.len(data)
+    if n == 0 {
+        return string.new()
     }
-    if padding == Padded {
-        while list.len(out) % 8 != 0 {
-            list.push(mut out, b'=')
-        }
+    let full = n / 5
+    let rem = n % 5
+    let out_len = if rem == 0 {
+        full * 8
+    } else if padding == Padded {
+        (full + 1) * 8
+    } else {
+        full * 8 + (rem * 8 + 4) / 5
+    }
+    let mut out: Bytes = list.with_capacity(out_len)
+    list.fill(mut out, out_len, b'=')
+    let full_end = full * 5
+    let mut src = 0u64
+    let mut dst = 0u64
+    while src < full_end {
+        let hi: u64 = int.widen(list.word_be::[u32](data, src))
+        let lo: u64 = int.widen(data[src + 4])
+        let w = (hi << 8) | lo
+        let packed: u64 = int.widen(lut[(w >> 35) & 31])
+            | (int.widen(lut[(w >> 30) & 31]) << 8)
+            | (int.widen(lut[(w >> 25) & 31]) << 16)
+            | (int.widen(lut[(w >> 20) & 31]) << 24)
+            | (int.widen(lut[(w >> 15) & 31]) << 32)
+            | (int.widen(lut[(w >> 10) & 31]) << 40)
+            | (int.widen(lut[(w >> 5) & 31]) << 48)
+            | (int.widen(lut[w & 31]) << 56)
+        list.set_word_le(mut out, dst, packed)
+        src += 5
+        dst += 8
+    }
+    if rem == 1 {
+        let b0: u64 = int.widen(data[src])
+        out[dst] = lut[b0 >> 3]
+        out[dst + 1] = lut[(b0 & 7) << 2]
+    } else if rem == 2 {
+        let b0: u64 = int.widen(data[src])
+        let b1: u64 = int.widen(data[src + 1])
+        out[dst] = lut[b0 >> 3]
+        out[dst + 1] = lut[((b0 & 7) << 2) | (b1 >> 6)]
+        out[dst + 2] = lut[(b1 >> 1) & 31]
+        out[dst + 3] = lut[(b1 & 1) << 4]
+    } else if rem == 3 {
+        let b0: u64 = int.widen(data[src])
+        let b1: u64 = int.widen(data[src + 1])
+        let b2: u64 = int.widen(data[src + 2])
+        out[dst] = lut[b0 >> 3]
+        out[dst + 1] = lut[((b0 & 7) << 2) | (b1 >> 6)]
+        out[dst + 2] = lut[(b1 >> 1) & 31]
+        out[dst + 3] = lut[((b1 & 1) << 4) | (b2 >> 4)]
+        out[dst + 4] = lut[(b2 & 15) << 1]
+    } else if rem == 4 {
+        let w: u64 = int.widen(list.word_be::[u32](data, src))
+        out[dst] = lut[(w >> 27) & 31]
+        out[dst + 1] = lut[(w >> 22) & 31]
+        out[dst + 2] = lut[(w >> 17) & 31]
+        out[dst + 3] = lut[(w >> 12) & 31]
+        out[dst + 4] = lut[(w >> 7) & 31]
+        out[dst + 5] = lut[(w >> 2) & 31]
+        out[dst + 6] = lut[(w & 3) << 3]
     }
     result.unwrap(string.from_utf8(take out))
 }
 
 pub fn encode(data: Bytes, kind: Alphabet, padding: Padding) -> String {
-    render(data, alphabet(kind), padding)
+    match kind {
+        Standard => encode_with(data, STANDARD_ENCODE, padding),
+        Hex => encode_with(data, HEX_ENCODE, padding),
+    }
 }
 
-fn read_digit(digits: Bytes, b: u8) -> Result[u8, Error] {
-    let Some(i) = list.find_byte(digits, 0, 32, b) else {
-        return Error(InvalidDigit)
+cold fn classify_rfc_error(raw: Bytes, lut: Inline[u8, 256], padding: Padding) -> Error noalloc {
+    let mut pads = 0u64
+    for b in raw {
+        if b == b'=' {
+            if padding == Unpadded {
+                return InvalidPadding
+            }
+            pads += 1
+        } else {
+            if pads != 0 {
+                return InvalidPadding
+            }
+            if lut[b] >= 32 {
+                return InvalidDigit
+            }
+        }
     }
-    Ok(int.narrow(i))
+    if padding == Padded && (list.len(raw) % 8 != 0 || pads > 6) {
+        return InvalidPadding
+    }
+    InvalidLength
+}
+
+fn decode_blocks(raw: Bytes, digits_len: u64, lut: Inline[u8, 256]) -> Result[Bytes, Error] {
+    let full = digits_len / 8
+    let rem = digits_len % 8
+    let out_len = full * 5 + (rem * 5) / 8
+    let mut out: Bytes = list.with_capacity(out_len)
+    list.fill(mut out, out_len, 0)
+    let full_end = full * 8
+    let mut src = 0u64
+    let mut dst = 0u64
+    while src < full_end {
+        let v0 = lut[raw[src]]
+        let v1 = lut[raw[src + 1]]
+        let v2 = lut[raw[src + 2]]
+        let v3 = lut[raw[src + 3]]
+        let v4 = lut[raw[src + 4]]
+        let v5 = lut[raw[src + 5]]
+        let v6 = lut[raw[src + 6]]
+        let v7 = lut[raw[src + 7]]
+        if ((v0 | v1 | v2 | v3) | (v4 | v5 | v6 | v7)) >= 32 {
+            return Error(InvalidDigit)
+        }
+        let w: u64 = (int.widen(v0) << 35)
+            | (int.widen(v1) << 30)
+            | (int.widen(v2) << 25)
+            | (int.widen(v3) << 20)
+            | (int.widen(v4) << 15)
+            | (int.widen(v5) << 10)
+            | (int.widen(v6) << 5)
+            | int.widen(v7)
+        list.set_word_be(mut out, dst, int.truncate::[u64, u32](w >> 8))
+        out[dst + 4] = int.truncate(w)
+        src += 8
+        dst += 5
+    }
+    if rem == 2 {
+        let v0 = lut[raw[src]]
+        let v1 = lut[raw[src + 1]]
+        if (v0 | v1) >= 32 {
+            return Error(InvalidDigit)
+        }
+        if (v1 & 3) != 0 {
+            return Error(NonCanonical)
+        }
+        out[dst] = (v0 << 3) | (v1 >> 2)
+    } else if rem == 4 {
+        let v0 = lut[raw[src]]
+        let v1 = lut[raw[src + 1]]
+        let v2 = lut[raw[src + 2]]
+        let v3 = lut[raw[src + 3]]
+        if (v0 | v1 | v2 | v3) >= 32 {
+            return Error(InvalidDigit)
+        }
+        if (v3 & 15) != 0 {
+            return Error(NonCanonical)
+        }
+        out[dst] = (v0 << 3) | (v1 >> 2)
+        out[dst + 1] = (v1 << 6) | (v2 << 1) | (v3 >> 4)
+    } else if rem == 5 {
+        let v0 = lut[raw[src]]
+        let v1 = lut[raw[src + 1]]
+        let v2 = lut[raw[src + 2]]
+        let v3 = lut[raw[src + 3]]
+        let v4 = lut[raw[src + 4]]
+        if ((v0 | v1 | v2) | (v3 | v4)) >= 32 {
+            return Error(InvalidDigit)
+        }
+        if (v4 & 1) != 0 {
+            return Error(NonCanonical)
+        }
+        out[dst] = (v0 << 3) | (v1 >> 2)
+        out[dst + 1] = (v1 << 6) | (v2 << 1) | (v3 >> 4)
+        out[dst + 2] = (v3 << 4) | (v4 >> 1)
+    } else if rem == 7 {
+        let v0 = lut[raw[src]]
+        let v1 = lut[raw[src + 1]]
+        let v2 = lut[raw[src + 2]]
+        let v3 = lut[raw[src + 3]]
+        let v4 = lut[raw[src + 4]]
+        let v5 = lut[raw[src + 5]]
+        let v6 = lut[raw[src + 6]]
+        if ((v0 | v1 | v2 | v3) | (v4 | v5 | v6)) >= 32 {
+            return Error(InvalidDigit)
+        }
+        if (v6 & 7) != 0 {
+            return Error(NonCanonical)
+        }
+        let w: u64 = (int.widen(v0) << 30)
+            | (int.widen(v1) << 25)
+            | (int.widen(v2) << 20)
+            | (int.widen(v3) << 15)
+            | (int.widen(v4) << 10)
+            | (int.widen(v5) << 5)
+            | int.widen(v6)
+        list.set_word_be(mut out, dst, int.truncate::[u64, u32](w >> 3))
+    }
+    Ok(take out)
+}
+
+fn decode_rfc(raw: Bytes, lut: Inline[u8, 256], padding: Padding) -> Result[Bytes, Error] {
+    let n = list.len(raw)
+    if n == 0 {
+        return Ok(b"")
+    }
+    let digits_len = if padding == Padded {
+        let mut pads = 0u64
+        while pads < n && raw[n - 1 - pads] == b'=' {
+            pads += 1
+        }
+        if n % 8 != 0 || pads > 6 || pads == 2 || pads == 5 {
+            return Error(classify_rfc_error(raw, lut, padding))
+        }
+        n - pads
+    } else {
+        let rem = n % 8
+        if rem == 1 || rem == 3 || rem == 6 {
+            return Error(classify_rfc_error(raw, lut, padding))
+        }
+        n
+    }
+    match decode_blocks(raw, digits_len, lut) {
+        Ok(take out) => Ok(take out),
+        Error(NonCanonical) => Error(NonCanonical),
+        Error(_) => Error(classify_rfc_error(raw, lut, padding)),
+    }
 }
 
 /// Requires uppercase and the exact selected padding convention.
 pub fn decode(text: String, kind: Alphabet, padding: Padding) -> Result[Bytes, Error] {
     let raw = string.as_bytes(text)
-    let digits = alphabet(kind)
-    let mut words: Bytes = list.new()
-    let mut pads = 0u64
-    for b in raw {
-        if b == b'=' {
-            if padding == Unpadded {
-                return Error(InvalidPadding)
-            }
-            pads += 1
-        } else {
-            if pads != 0 {
-                return Error(InvalidPadding)
-            }
-            list.push(mut words, read_digit(digits, b)?)
-        }
+    match kind {
+        Standard => decode_rfc(raw, STANDARD_DECODE, padding),
+        Hex => decode_rfc(raw, HEX_DECODE, padding),
     }
-    if padding == Padded && (list.len(raw) % 8 != 0 || pads > 6) {
-        return Error(InvalidPadding)
-    }
-    regroup(words, 5, 8, false)
-}
-
-fn crockford() -> Bytes {
-    b"0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 }
 
 pub fn encode_crockford(data: Bytes) -> String {
-    render(data, crockford(), Unpadded)
+    encode_with(data, CROCKFORD_ENCODE, Unpadded)
 }
 
 /// Accepts either case, I/L as 1, O as 0, and optionally ignores hyphens.
 pub fn decode_crockford(text: String, skip_hyphens: bool) -> Result[Bytes, Error] {
-    let mut words: Bytes = list.new()
-    let digits = crockford()
-    for b in string.as_bytes(text) {
-        if skip_hyphens && b == b'-' {
+    let raw = string.as_bytes(text)
+    let n = list.len(raw)
+    if n == 0 {
+        return Ok(b"")
+    }
+    if !skip_hyphens || list.find_byte(raw, 0, n, b'-') == None {
+        let rem = n % 8
+        if rem == 1 || rem == 3 || rem == 6 {
+            for b in raw {
+                if CROCKFORD_DECODE[b] >= 32 {
+                    return Error(InvalidDigit)
+                }
+            }
+            return Error(InvalidLength)
+        }
+        return decode_blocks(raw, n, CROCKFORD_DECODE)
+    }
+    let mut out: Bytes = list.with_capacity((n * 5) / 8)
+    let mut bits = 0u64
+    let mut acc = 0u64
+    for b in raw {
+        if b == b'-' {
             continue
         }
-        let c = if b >= b'a' && b <= b'z' {
-            b - 32
-        } else {
-            b
+        let v = CROCKFORD_DECODE[b]
+        if v >= 32 {
+            return Error(InvalidDigit)
         }
-        let d = if c == b'O' {
-            b'0'
-        } else if c == b'I' || c == b'L' {
-            b'1'
-        } else {
-            c
+        acc = (acc << 5) | int.widen(v)
+        bits += 5
+        if bits >= 8 {
+            bits -= 8
+            list.push(mut out, int.truncate(acc >> bits))
+            acc &= (1u64 << bits) - 1
         }
-        list.push(mut words, read_digit(digits, d)?)
     }
-    regroup(words, 5, 8, false)
+    if bits >= 5 {
+        return Error(InvalidLength)
+    }
+    if acc != 0 {
+        return Error(NonCanonical)
+    }
+    Ok(take out)
 }

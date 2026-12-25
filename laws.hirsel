@@ -367,3 +367,654 @@ fn base58_long_power() -> Result[(), ()] {
     assert(base58.encode(want, base58.Bitcoin) == text)
     Ok(())
 }
+
+fn prng_bytes(seed: u64, n: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(n)
+    let mut s = seed ^ 0x9e3779b97f4a7c15
+    for _ in 0u64 .. n {
+        s = int.wrapping_add(int.wrapping_mul(s, 6364136223846793005), 1442695040888963407)
+        list.push(mut out, int.truncate(s >> 56))
+    }
+    take out
+}
+
+fn ref_base32_encode(data: Bytes, digits: Bytes, padded: bool) -> String {
+    let mut out: Bytes = list.new()
+    let mut bits = 0u64
+    let mut acc = 0u64
+    for b in data {
+        acc = (acc << 8) | int.widen(b)
+        bits += 8
+        while bits >= 5 {
+            bits -= 5
+            list.push(mut out, digits[(acc >> bits) & 31])
+            acc &= (1u64 << bits) - 1
+        }
+    }
+    if bits != 0 {
+        list.push(mut out, digits[(acc << (5 - bits)) & 31])
+    }
+    if padded {
+        while list.len(out) % 8 != 0 {
+            list.push(mut out, b'=')
+        }
+    }
+    result.unwrap(string.from_utf8(take out))
+}
+
+fn ref_base32_decode(text: String, digits: Bytes, padded: bool) -> Result[Bytes, base32.Error] {
+    let raw = string.as_bytes(text)
+    let mut words: Bytes = list.new()
+    let mut pads = 0u64
+    for b in raw {
+        if b == b'=' {
+            if !padded {
+                return Error(base32.InvalidPadding)
+            }
+            pads += 1
+        } else {
+            if pads != 0 {
+                return Error(base32.InvalidPadding)
+            }
+            let Some(i) = list.find_byte(digits, 0, 32, b) else {
+                return Error(base32.InvalidDigit)
+            }
+            list.push(mut words, int.narrow(i))
+        }
+    }
+    if padded && (list.len(raw) % 8 != 0 || pads > 6) {
+        return Error(base32.InvalidPadding)
+    }
+    let mut out: Bytes = list.new()
+    let mut bits = 0u64
+    let mut acc = 0u64
+    for w in words {
+        acc = (acc << 5) | int.widen(w)
+        bits += 5
+        if bits >= 8 {
+            bits -= 8
+            list.push(mut out, int.truncate(acc >> bits))
+            acc &= (1u64 << bits) - 1
+        }
+    }
+    if bits >= 5 {
+        return Error(base32.InvalidLength)
+    }
+    if acc != 0 {
+        return Error(base32.NonCanonical)
+    }
+    Ok(take out)
+}
+
+fn ref_crockford_decode(text: String, skip_hyphens: bool) -> Result[Bytes, base32.Error] {
+    let digits = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+    let mut words: Bytes = list.new()
+    for b in string.as_bytes(text) {
+        if skip_hyphens && b == b'-' {
+            continue
+        }
+        let c = if b >= b'a' && b <= b'z' {
+            b - 32
+        } else {
+            b
+        }
+        let d = if c == b'O' {
+            b'0'
+        } else if c == b'I' || c == b'L' {
+            b'1'
+        } else {
+            c
+        }
+        let Some(i) = list.find_byte(digits, 0, 32, d) else {
+            return Error(base32.InvalidDigit)
+        }
+        list.push(mut words, int.narrow(i))
+    }
+    let mut out: Bytes = list.new()
+    let mut bits = 0u64
+    let mut acc = 0u64
+    for w in words {
+        acc = (acc << 5) | int.widen(w)
+        bits += 5
+        if bits >= 8 {
+            bits -= 8
+            list.push(mut out, int.truncate(acc >> bits))
+            acc &= (1u64 << bits) - 1
+        }
+    }
+    if bits >= 5 {
+        return Error(base32.InvalidLength)
+    }
+    if acc != 0 {
+        return Error(base32.NonCanonical)
+    }
+    Ok(take out)
+}
+
+@test
+fn base32_differential_oracle_all_lengths_and_errors() -> Result[(), ()] {
+    let std_digits = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    let hex_digits = b"0123456789ABCDEFGHIJKLMNOPQRSTUV"
+    let crock_digits = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+    for n in 0u64 .. 132 {
+        let data = prng_bytes(1000 + n, n)
+        let sp = base32.encode(data, base32.Standard, base32.Padded)
+        assert(sp == ref_base32_encode(data, std_digits, true))
+        assert(base32.decode(sp, base32.Standard, base32.Padded) == Ok(clone(data)))
+
+        let su = base32.encode(data, base32.Standard, base32.Unpadded)
+        assert(su == ref_base32_encode(data, std_digits, false))
+        assert(base32.decode(su, base32.Standard, base32.Unpadded) == Ok(clone(data)))
+
+        let hp = base32.encode(data, base32.Hex, base32.Padded)
+        assert(hp == ref_base32_encode(data, hex_digits, true))
+        assert(base32.decode(hp, base32.Hex, base32.Padded) == Ok(clone(data)))
+
+        let hu = base32.encode(data, base32.Hex, base32.Unpadded)
+        assert(hu == ref_base32_encode(data, hex_digits, false))
+        assert(base32.decode(hu, base32.Hex, base32.Unpadded) == Ok(clone(data)))
+
+        let cr = base32.encode_crockford(data)
+        assert(cr == ref_base32_encode(data, crock_digits, false))
+        assert(base32.decode_crockford(cr, false) == Ok(clone(data)))
+        assert(base32.decode_crockford(cr, true) == Ok(clone(data)))
+    }
+
+    for n in [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 7u64, 8u64, 16u64, 32u64, 1024u64, 4096u64] {
+        let z = list.filled(n, 0u8)
+        let f = list.filled(n, 0xffu8)
+        let p = prng_bytes(9000 + n, n)
+        for sample in [z, f, p] {
+            let sp = base32.encode(sample, base32.Standard, base32.Padded)
+            assert(sp == ref_base32_encode(sample, std_digits, true))
+            assert(base32.decode(sp, base32.Standard, base32.Padded) == Ok(clone(sample)))
+            let hu = base32.encode(sample, base32.Hex, base32.Unpadded)
+            assert(hu == ref_base32_encode(sample, hex_digits, false))
+            assert(base32.decode(hu, base32.Hex, base32.Unpadded) == Ok(clone(sample)))
+            let cr = base32.encode_crockford(sample)
+            assert(cr == ref_base32_encode(sample, crock_digits, false))
+            assert(base32.decode_crockford(cr, false) == Ok(clone(sample)))
+        }
+    }
+
+    let mut all_bytes: Bytes = list.with_capacity(256)
+    for b in 0u32 .. 256 {
+        list.push(mut all_bytes, int.narrow(b))
+    }
+    for kind in [base32.Standard, base32.Hex] {
+        let digits = if kind == base32.Standard {
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+        } else {
+            b"0123456789ABCDEFGHIJKLMNOPQRSTUV"
+        }
+        let enc = base32.encode(all_bytes, kind, base32.Padded)
+        assert(enc == ref_base32_encode(all_bytes, digits, true))
+        assert(base32.decode(enc, kind, base32.Padded) == Ok(clone(all_bytes)))
+    }
+
+    for ascii in 0u32 .. 128 {
+        let c = option.unwrap(char.from_u32(ascii))
+        for pos in 0u64 .. 8 {
+            let mut s = string.with_capacity(8)
+            for k in 0u64 .. 8 {
+                if k == pos {
+                    string.push_char(mut s, c)
+                } else {
+                    string.push_char(mut s, 'A')
+                }
+            }
+            assert(
+                base32.decode(s, base32.Standard, base32.Padded)
+                    == ref_base32_decode(s, std_digits, true),
+            )
+            assert(
+                base32.decode(s, base32.Standard, base32.Unpadded)
+                    == ref_base32_decode(s, std_digits, false),
+            )
+            assert(
+                base32.decode(s, base32.Hex, base32.Padded)
+                    == ref_base32_decode(s, hex_digits, true),
+            )
+            assert(
+                base32.decode(s, base32.Hex, base32.Unpadded)
+                    == ref_base32_decode(s, hex_digits, false),
+            )
+            assert(base32.decode_crockford(s, false) == ref_crockford_decode(s, false))
+            assert(base32.decode_crockford(s, true) == ref_crockford_decode(s, true))
+        }
+    }
+
+    for bad_utf8 in ["AAAA\u{0080}AAA", "AAAA\u{00ff}AAA", "AA\u{07ff}AAAAA", "\u{1f600}AAAA"] {
+        assert(
+            base32.decode(bad_utf8, base32.Standard, base32.Padded)
+                == ref_base32_decode(bad_utf8, std_digits, true),
+        )
+        assert(
+            base32.decode(bad_utf8, base32.Standard, base32.Unpadded)
+                == ref_base32_decode(bad_utf8, std_digits, false),
+        )
+        assert(
+            base32.decode(bad_utf8, base32.Hex, base32.Padded)
+                == ref_base32_decode(bad_utf8, hex_digits, true),
+        )
+        assert(base32.decode_crockford(bad_utf8, false) == ref_crockford_decode(bad_utf8, false))
+        assert(base32.decode_crockford(bad_utf8, true) == ref_crockford_decode(bad_utf8, true))
+    }
+
+    let edge_cases = [
+        "!",
+        "A!",
+        "AA!",
+        "AAA!",
+        "AAAA!",
+        "AAAAA!",
+        "AAAAAA!",
+        "A=",
+        "AA=",
+        "AAA=",
+        "AAAA=",
+        "AAAAA=",
+        "AAAAAA=",
+        "AAAAAAA=",
+        "AA======",
+        "AB======",
+        "AAAA====",
+        "AAAB====",
+        "AAAAA===",
+        "AAAAB===",
+        "AAAAAAA=",
+        "AAAAAAB=",
+        "A!======",
+        "======!=",
+        "==!=====",
+        "========",
+        "A=======",
+        "AAA=====",
+        "AAAAAA==",
+        "A-A-A-A-",
+        "-A-A-",
+        "---",
+        "1-2-3-4-5-6-7-8",
+        "oOiIlL01",
+        "oO-iI-lL-01",
+    ]
+    for s in edge_cases {
+        assert(
+            base32.decode(s, base32.Standard, base32.Padded)
+                == ref_base32_decode(s, std_digits, true),
+        )
+        assert(
+            base32.decode(s, base32.Standard, base32.Unpadded)
+                == ref_base32_decode(s, std_digits, false),
+        )
+        assert(
+            base32.decode(s, base32.Hex, base32.Padded) == ref_base32_decode(s, hex_digits, true),
+        )
+        assert(
+            base32.decode(s, base32.Hex, base32.Unpadded)
+                == ref_base32_decode(s, hex_digits, false),
+        )
+        assert(base32.decode_crockford(s, false) == ref_crockford_decode(s, false))
+        assert(base32.decode_crockford(s, true) == ref_crockford_decode(s, true))
+    }
+    Ok(())
+}
+
+fn ref_base58_accumulate(mut digits: Bytes, radix: u64, base: u64, digit: u64) {
+    let mut carry = digit
+    for i in 0u64 .. list.len(digits) {
+        let old: u64 = int.widen(digits[i])
+        carry += old * radix
+        digits[i] = int.narrow(carry % base)
+        carry /= base
+    }
+    while carry > 0 {
+        list.push(mut digits, int.narrow(carry % base))
+        carry /= base
+    }
+}
+
+fn ref_base58_encode(data: Bytes, table: Bytes) -> String {
+    let mut digits: Bytes = list.new()
+    let mut zeros = 0u64
+    for b in data {
+        if list.len(digits) == 0 && b == 0 {
+            zeros += 1
+        } else {
+            ref_base58_accumulate(mut digits, 256, 58, int.widen(b))
+        }
+    }
+    let mut out = list.filled(zeros, b'1')
+    for i in 0u64 .. list.len(digits) {
+        let d = digits[list.len(digits) - 1 - i]
+        list.push(mut out, table[int.widen(d)])
+    }
+    result.unwrap(string.from_utf8(take out))
+}
+
+fn ref_base58_decode(text: String, table: Bytes) -> Result[Bytes, base58.Error] {
+    let mut digits: Bytes = list.new()
+    let mut zeros = 0u64
+    for b in string.as_bytes(text) {
+        let Some(d) = list.find_byte(table, 0, 58, b) else {
+            return Error(base58.InvalidDigit())
+        }
+        if list.len(digits) == 0 && d == 0 {
+            zeros += 1
+        } else {
+            ref_base58_accumulate(mut digits, 58, 256, d)
+        }
+    }
+    for _ in 0u64 .. zeros {
+        list.push(mut digits, 0)
+    }
+    list.reverse(mut digits)
+    Ok(take digits)
+}
+
+@test
+fn base58_differential_oracle_all_lengths_and_errors() -> Result[(), ()] {
+    let btc = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    let flk = b"123456789abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ"
+
+    for n in 0u64 .. 132 {
+        let data = prng_bytes(2000 + n, n)
+        let eb = base58.encode(data, base58.Bitcoin)
+        assert(eb == ref_base58_encode(data, btc))
+        assert(base58.decode(eb, base58.Bitcoin) == Ok(clone(data)))
+        let ef = base58.encode(data, base58.Flickr)
+        assert(ef == ref_base58_encode(data, flk))
+        assert(base58.decode(ef, base58.Flickr) == Ok(clone(data)))
+    }
+
+    for n in [159u64, 160u64, 161u64, 162u64, 168u64, 175u64, 256u64, 512u64, 1024u64] {
+        let data = prng_bytes(5000 + n, n)
+        let eb = base58.encode(data, base58.Bitcoin)
+        assert(eb == ref_base58_encode(data, btc))
+        assert(base58.decode(eb, base58.Bitcoin) == Ok(clone(data)))
+        let ef = base58.encode(data, base58.Flickr)
+        assert(ef == ref_base58_encode(data, flk))
+        assert(base58.decode(ef, base58.Flickr) == Ok(clone(data)))
+    }
+
+    for n in [
+        0u64,
+        1u64,
+        7u64,
+        8u64,
+        9u64,
+        15u64,
+        16u64,
+        17u64,
+        32u64,
+        64u64,
+        160u64,
+        161u64,
+        256u64,
+        1024u64,
+    ] {
+        let z = list.filled(n, 0u8)
+        let f = list.filled(n, 0xffu8)
+        assert(base58.encode(z, base58.Bitcoin) == ref_base58_encode(z, btc))
+        assert(base58.decode(base58.encode(z, base58.Bitcoin), base58.Bitcoin) == Ok(clone(z)))
+        assert(base58.encode(f, base58.Bitcoin) == ref_base58_encode(f, btc))
+        assert(base58.decode(base58.encode(f, base58.Bitcoin), base58.Bitcoin) == Ok(clone(f)))
+        let mut lz: Bytes = list.filled(13, 0u8)
+        list.append(mut lz, prng_bytes(7000 + n, n))
+        let enc_lz = base58.encode(lz, base58.Bitcoin)
+        assert(enc_lz == ref_base58_encode(lz, btc))
+        assert(base58.decode(enc_lz, base58.Bitcoin) == Ok(take lz))
+    }
+
+    let p4k = prng_bytes(40960, 4096)
+    let e4k = base58.encode(p4k, base58.Bitcoin)
+    assert(base58.decode(e4k, base58.Bitcoin) == Ok(clone(p4k)))
+    let e4k_f = base58.encode(p4k, base58.Flickr)
+    assert(base58.decode(e4k_f, base58.Flickr) == Ok(take p4k))
+
+    for ascii in 0u32 .. 128 {
+        let c = option.unwrap(char.from_u32(ascii))
+        for prefix_len in [0u64, 9u64, 10u64, 11u64, 240u64, 241u64] {
+            let mut s = times("2", prefix_len)
+            string.push_char(mut s, c)
+            string.push(mut s, "345")
+            let want_b = ref_base58_decode(s, btc)
+            assert(base58.decode(s, base58.Bitcoin) == want_b)
+            let want_f = ref_base58_decode(s, flk)
+            assert(base58.decode(s, base58.Flickr) == want_f)
+        }
+    }
+
+    let mut bad_hi_1 = times("2", 250)
+    string.push(mut bad_hi_1, "\u{00c0}")
+    let mut bad_hi_2 = times("2", 250)
+    string.push(mut bad_hi_2, "\u{1f600}")
+    for bad_hi in ["\u{0080}", "123456789A\u{00ff}BC", take bad_hi_1, take bad_hi_2] {
+        assert(base58.decode(bad_hi, base58.Bitcoin) == Error(base58.InvalidDigit()))
+        assert(base58.decode(bad_hi, base58.Flickr) == Error(base58.InvalidDigit()))
+    }
+    Ok(())
+}
+
+fn ref_base85_encode(data: Bytes, adobe: bool, framed: bool) -> String {
+    let table =
+        b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#"
+    let mut out: Bytes = list.new()
+    if framed {
+        list.append(mut out, b"<~")
+    }
+    let mut i = 0u64
+    while i < list.len(data) {
+        let mut word = 0u64
+        let mut count = 0u64
+        for _ in 0u64 .. 4 {
+            word <<= 8
+            if i < list.len(data) {
+                word |= int.widen(data[i])
+                i += 1
+                count += 1
+            }
+        }
+        if adobe && word == 0 && count == 4 {
+            list.push(mut out, b'z')
+        } else {
+            let mut divisor = 52200625u64
+            for _ in 0u64 .. count + 1 {
+                let d = word / divisor % 85
+                let b = if adobe {
+                    int.narrow(33 + d)
+                } else {
+                    table[d]
+                }
+                list.push(mut out, b)
+                divisor /= 85
+            }
+        }
+    }
+    if framed {
+        list.append(mut out, b"~>")
+    }
+    result.unwrap(string.from_utf8(take out))
+}
+
+fn ref_z85_decode(text: String) -> Result[Bytes, base85.Error] {
+    if string.byte_len(text) % 5 != 0 {
+        return Error(base85.InvalidLength)
+    }
+    let table =
+        b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#"
+    let mut out: Bytes = list.new()
+    let mut word = 0u64
+    let mut count = 0u64
+    for b in string.as_bytes(text) {
+        let Some(d) = list.find_byte(table, 0, 85, b) else {
+            return Error(base85.InvalidDigit)
+        }
+        word = word * 85 + d
+        count += 1
+        if count == 5 {
+            if word > 0xffffffff {
+                return Error(base85.Overflow)
+            }
+            for k in 0u64 .. 4 {
+                list.push(mut out, int.narrow((word >> (24 - k * 8)) & 255))
+            }
+            count = 0
+            word = 0
+        }
+    }
+    Ok(take out)
+}
+
+fn ref_ascii85_decode(text: String) -> Result[Bytes, base85.Error] {
+    let trimmed = string.trim_ascii(text)
+    let all = string.as_bytes(trimmed)
+    let mut lo = 0u64
+    let mut hi = list.len(all)
+    if list.starts_with(all, b"<~") {
+        if hi < 4 || !list.ends_with(all, b"~>") {
+            return Error(base85.InvalidFrame)
+        }
+        lo = 2
+        hi -= 2
+    } else if list.ends_with(all, b"~>") {
+        return Error(base85.InvalidFrame)
+    }
+    let raw = list.slice(all, lo, hi)
+    let mut out: Bytes = list.new()
+    let mut word = 0u64
+    let mut count = 0u64
+    for b in raw {
+        if b == 0 || b == 9 || b == 10 || b == 12 || b == 13 || b == 32 {
+            continue
+        }
+        if b == b'z' {
+            if count != 0 {
+                return Error(base85.InvalidDigit)
+            }
+            list.append(mut out, b"\x00\x00\x00\x00")
+            continue
+        }
+        if b < 33 || b > 117 {
+            return Error(base85.InvalidDigit)
+        }
+        word = word * 85 + int.widen(b - 33)
+        count += 1
+        if count == 5 {
+            if word == 0 {
+                return Error(base85.NonCanonical)
+            }
+            if word > 0xffffffff {
+                return Error(base85.Overflow)
+            }
+            for k in 0u64 .. 4 {
+                list.push(mut out, int.narrow((word >> (24 - k * 8)) & 255))
+            }
+            word = 0
+            count = 0
+        }
+    }
+    if count == 1 {
+        return Error(base85.InvalidLength)
+    }
+    if count > 1 {
+        let mut scale = 1u64
+        for _ in count .. 5 {
+            scale *= 85
+        }
+        let filled = (word + 1) * scale - 1
+        let bits = (5 - count) * 8
+        if filled > 0xffffffff {
+            return Error(base85.Overflow)
+        }
+        if ((filled >> bits) << bits) / scale != word {
+            return Error(base85.NonCanonical)
+        }
+        for k in 0u64 .. count - 1 {
+            list.push(mut out, int.narrow((filled >> (24 - k * 8)) & 255))
+        }
+    }
+    Ok(take out)
+}
+
+@test
+fn base85_differential_oracle_all_lengths_and_errors() -> Result[(), ()] {
+    for n in 0u64 .. 132 {
+        let data = prng_bytes(3000 + n, n)
+        if n % 4 == 0 {
+            let z = result.unwrap(base85.encode_z85(data))
+            assert(z == ref_base85_encode(data, false, false))
+            assert(base85.decode_z85(z) == Ok(clone(data)))
+        } else {
+            assert(base85.encode_z85(data) == Error(base85.InvalidLength))
+        }
+        let a_bare = base85.encode_ascii85(data, false)
+        assert(a_bare == ref_base85_encode(data, true, false))
+        assert(base85.decode_ascii85(a_bare) == Ok(clone(data)))
+
+        let a_framed = base85.encode_ascii85(data, true)
+        assert(a_framed == ref_base85_encode(data, true, true))
+        assert(base85.decode_ascii85(a_framed) == Ok(clone(data)))
+    }
+
+    for n in [0u64, 4u64, 8u64, 12u64, 16u64, 1024u64, 4096u64] {
+        let z = list.filled(n, 0u8)
+        let f = list.filled(n, 0xffu8)
+        let p = prng_bytes(8000 + n, n)
+        for sample in [z, f, p] {
+            let ez = result.unwrap(base85.encode_z85(sample))
+            assert(ez == ref_base85_encode(sample, false, false))
+            assert(base85.decode_z85(ez) == Ok(clone(sample)))
+            let ea = base85.encode_ascii85(sample, true)
+            assert(ea == ref_base85_encode(sample, true, true))
+            assert(base85.decode_ascii85(ea) == Ok(clone(sample)))
+        }
+    }
+
+    for ascii in 0u32 .. 128 {
+        let c = option.unwrap(char.from_u32(ascii))
+        for pos in 0u64 .. 5 {
+            let mut s = string.with_capacity(5)
+            for k in 0u64 .. 5 {
+                if k == pos {
+                    string.push_char(mut s, c)
+                } else {
+                    string.push_char(mut s, '!')
+                }
+            }
+            assert(base85.decode_z85(s) == ref_z85_decode(s))
+            assert(base85.decode_ascii85(s) == ref_ascii85_decode(s))
+        }
+    }
+
+    for s in [
+        "0000\u{0080}",
+        "00\u{00ff}00",
+        "\u{1f600}0",
+        "%nSc0",
+        "%nSc1",
+        "s8W-!",
+        "s8W-\"",
+        "s8W-\"~",
+        "z! ! ! ! !",
+        " ! ! z ! ! ",
+        "!!z!!",
+        "z\t\n\r z",
+        "<~zBOu!r\nDZz~>",
+        "!!!!!",
+        "zzzzz",
+        "!",
+        "!#",
+        "!!#",
+        "!!!#",
+        "uu",
+        "uuu",
+        "uuuu",
+        "uuuuu",
+    ] {
+        assert(base85.decode_z85(s) == ref_z85_decode(s))
+        assert(base85.decode_ascii85(s) == ref_ascii85_decode(s))
+    }
+    Ok(())
+}

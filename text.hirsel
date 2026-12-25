@@ -35,7 +35,6 @@ pub type Decoder: send {
     consumed: u64,
 }
 
-// Unicode CP1252.TXT mapping for 0x80..=0x9F; 0 marks the five undefined bytes.
 const CP1252_HIGH: Inline[
     u32,
     32,
@@ -73,6 +72,38 @@ const CP1252_HIGH: Inline[
     0x017E,
     0x0178,
 ]
+
+const CP1252_UTF8: Inline[u32, 32] = make_cp1252_utf8()
+
+const UTF16LE_ASCII_MASK: Inline[
+    u8,
+    16,
+] = [0x80, 0xFF, 0x80, 0xFF, 0x80, 0xFF, 0x80, 0xFF, 0x80, 0xFF, 0x80, 0xFF, 0x80, 0xFF, 0x80, 0xFF]
+
+const UTF16BE_ASCII_MASK: Inline[
+    u8,
+    16,
+] = [0xFF, 0x80, 0xFF, 0x80, 0xFF, 0x80, 0xFF, 0x80, 0xFF, 0x80, 0xFF, 0x80, 0xFF, 0x80, 0xFF, 0x80]
+
+fn make_cp1252_utf8() -> Inline[u32, 32] noalloc {
+    let mut table: Inline[u32, 32] = [0; 32]
+    for i in 0u64 .. 32 {
+        let cp = CP1252_HIGH[i]
+        if cp == 0 {
+            table[i] = 0
+        } else if cp < 0x800 {
+            let b0 = 0xC0 | (cp >> 6)
+            let b1 = 0x80 | (cp & 0x3F)
+            table[i] = (2u32 << 24) | (b0 << 16) | (b1 << 8)
+        } else {
+            let b0 = 0xE0 | (cp >> 12)
+            let b1 = 0x80 | ((cp >> 6) & 0x3F)
+            let b2 = 0x80 | (cp & 0x3F)
+            table[i] = (3u32 << 24) | (b0 << 16) | (b1 << 8) | b2
+        }
+    }
+    table
+}
 
 /// Detects a leading byte-order mark, checking four-byte marks before two-byte prefixes.
 pub fn detect_bom(data: Bytes) -> Option[(Encoding, u64)] noalloc {
@@ -289,19 +320,9 @@ fn decode_utf8_byte(mut d: Decoder, b: u8, cur_offset: u64, mut out: String) -> 
     d.pending_hi = 0xBF
 
     if d.pending_len == d.pending_need {
-        let b0: u32 = int.widen(d.pending_buf[0])
-        let b1: u32 = int.widen(d.pending_buf[1])
-        let cp: u32 = if d.pending_need == 2 {
-            ((b0 & 0x1F) << 6) | (b1 & 0x3F)
-        } else if d.pending_need == 3 {
-            let b2: u32 = int.widen(d.pending_buf[2])
-            ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
-        } else {
-            let b2: u32 = int.widen(d.pending_buf[2])
-            let b3: u32 = int.widen(d.pending_buf[3])
-            ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
-        }
-        string.push_char(mut out, option.unwrap(char.from_u32(cp)))
+        let need: u64 = int.widen(d.pending_need)
+        let snap = d.pending_buf
+        string.push(mut out, option.unwrap(string.view_utf8(bytebuf.view_inline(snap, 0, need))))
         d.pending_len = 0
     }
     Ok(())
@@ -326,9 +347,16 @@ fn decode_utf8_span(
 
     let split = utf8_bulk_split(src, i, end)
     if split > i {
-        if let Some(valid) = string.view_utf8(list.slice(src, i, split)) {
+        let span = list.slice(src, i, split)
+        if let Some(valid) = string.view_utf8(span) {
             string.push(mut out, valid)
             i = split
+        } else if let Error(err) = string.validate_utf8(span) {
+            if err.valid_up_to > 0 {
+                let prefix = list.slice(src, i, i + err.valid_up_to)
+                string.push(mut out, option.unwrap(string.view_utf8(prefix)))
+                i += err.valid_up_to
+            }
         }
     }
 
@@ -339,49 +367,60 @@ fn decode_utf8_span(
     Ok(())
 }
 
-fn push_utf8_bytes(mut buf: Bytes, cp: u32) {
+fn flush_stage_ref(mut out: String, stage: Inline[u8, 2048], mut slen: u64) {
+    if slen > 0 {
+        string.push(mut out, option.unwrap(string.view_utf8(bytebuf.view_inline(stage, 0, slen))))
+        slen = 0
+    }
+}
+
+fn stage_cp(mut stage: Inline[u8, 2048], mut slen: u64, cp: u32, mut out: String) {
+    if slen > 2044 {
+        flush_stage_ref(mut out, stage, mut slen)
+    }
     if cp < 0x80 {
-        list.push(mut buf, int.truncate(cp))
+        stage[slen] = int.truncate(cp)
+        slen += 1
     } else if cp < 0x800 {
-        list.push(mut buf, int.truncate(0xC0 | (cp >> 6)))
-        list.push(mut buf, int.truncate(0x80 | (cp & 0x3F)))
+        stage[slen] = int.truncate(0xC0 | (cp >> 6))
+        stage[slen + 1] = int.truncate(0x80 | (cp & 0x3F))
+        slen += 2
     } else if cp < 0x10000 {
-        list.push(mut buf, int.truncate(0xE0 | (cp >> 12)))
-        list.push(mut buf, int.truncate(0x80 | ((cp >> 6) & 0x3F)))
-        list.push(mut buf, int.truncate(0x80 | (cp & 0x3F)))
+        stage[slen] = int.truncate(0xE0 | (cp >> 12))
+        stage[slen + 1] = int.truncate(0x80 | ((cp >> 6) & 0x3F))
+        stage[slen + 2] = int.truncate(0x80 | (cp & 0x3F))
+        slen += 3
     } else {
-        list.push(mut buf, int.truncate(0xF0 | (cp >> 18)))
-        list.push(mut buf, int.truncate(0x80 | ((cp >> 12) & 0x3F)))
-        list.push(mut buf, int.truncate(0x80 | ((cp >> 6) & 0x3F)))
-        list.push(mut buf, int.truncate(0x80 | (cp & 0x3F)))
+        stage[slen] = int.truncate(0xF0 | (cp >> 18))
+        stage[slen + 1] = int.truncate(0x80 | ((cp >> 12) & 0x3F))
+        stage[slen + 2] = int.truncate(0x80 | ((cp >> 6) & 0x3F))
+        stage[slen + 3] = int.truncate(0x80 | (cp & 0x3F))
+        slen += 4
     }
 }
 
-fn flush_utf8_bytes(mut out: String, buf: Bytes) {
-    if list.len(buf) > 0 {
-        string.push(mut out, option.unwrap(string.view_utf8(buf)))
-    }
-}
-
-fn decode_utf16_unit_bytes(
+fn decode_utf16_unit_staged(
     mut d: Decoder,
     unit: u16,
     unit_offset: u64,
-    mut buf: Bytes,
+    mut stage: Inline[u8, 2048],
+    mut slen: u64,
+    mut out: String,
 ) -> Result[(), Error] {
     if d.high_surrogate != 0 {
         if unit >= 0xDC00 && unit <= 0xDFFF {
             let hi: u32 = int.widen(d.high_surrogate - 0xD800)
             let lo: u32 = int.widen(unit - 0xDC00)
             let cp: u32 = 0x10000 + ((hi << 10) | lo)
-            push_utf8_bytes(mut buf, cp)
+            stage_cp(mut stage, mut slen, cp, mut out)
             d.high_surrogate = 0
             return Ok(())
         }
+        flush_stage_ref(mut out, stage, mut slen)
         return fail(mut d, LoneSurrogate, d.high_offset, 2)
     }
     if unit < 0xD800 || unit > 0xDFFF {
-        push_utf8_bytes(mut buf, int.widen(unit))
+        stage_cp(mut stage, mut slen, int.widen(unit), mut out)
         return Ok(())
     }
     if unit <= 0xDBFF {
@@ -389,6 +428,7 @@ fn decode_utf16_unit_bytes(
         d.high_offset = unit_offset
         return Ok(())
     }
+    flush_stage_ref(mut out, stage, mut slen)
     fail(mut d, LoneSurrogate, unit_offset, 2)
 }
 
@@ -402,8 +442,9 @@ fn decode_utf16_span(
     mut out: String,
 ) -> Result[(), Error] {
     let mut i = start
-    let span = end - start
-    let mut buf: Bytes = list.with_capacity(span)
+    let mut stage: Inline[u8, 2048] = [0; 2048]
+    let mut slen = 0u64
+
     if d.pending_len == 1 && i < end {
         let b0: u16 = int.widen(d.pending_buf[0])
         let b1: u16 = int.widen(src[i])
@@ -413,60 +454,167 @@ fn decode_utf16_span(
             (b0 << 8) | b1
         }
         d.pending_len = 0
-        if let Error(e) = decode_utf16_unit_bytes(mut d, unit, d.pending_offset, mut buf) {
-            flush_utf8_bytes(mut out, buf)
-            return Error(e)
-        }
+        decode_utf16_unit_staged(mut d, unit, d.pending_offset, mut stage, mut slen, mut out)?
         i += 1
     }
 
     if le {
+        let mask_le: Simd[u8, 16] = simd.from(UTF16LE_ASCII_MASK)
         while i + 1 < end {
-            let b0 = src[i]
-            let b1 = src[i + 1]
-            if d.high_surrogate == 0 && b1 == 0 && b0 < 0x80 {
-                list.push(mut buf, b0)
+            let unit: u16 = list.word_le(src, i)
+            if d.high_surrogate == 0 && unit < 0x80 {
+                if slen >= 2048 {
+                    flush_stage_ref(mut out, stage, mut slen)
+                }
+                stage[slen] = int.truncate(unit)
+                slen += 1
                 i += 2
+                if i + 8 <= end && (list.word_le::[u64](src, i) & 0xff80ff80ff80ff80u64) == 0 {
+                    while i + 32 <= end {
+                        let v0: Simd[u8, 16] = list.lanes(src, i)
+                        let v1: Simd[u8, 16] = list.lanes(src, i + 16)
+                        if simd.any((v0 | v1) & mask_le) {
+                            break
+                        }
+                        if slen > 2032 {
+                            flush_stage_ref(mut out, stage, mut slen)
+                        }
+                        let packed: Simd[
+                            u8,
+                            16,
+                        ] = simd.shuffle(
+                            v0,
+                            v1,
+                            [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30],
+                        )
+                        inline.set_lanes(mut stage, slen, packed)
+                        slen += 16
+                        i += 32
+                    }
+                    while i + 8 <= end {
+                        let w: u64 = list.word_le(src, i)
+                        if (w & 0xff80ff80ff80ff80u64) != 0 {
+                            break
+                        }
+                        if slen > 2044 {
+                            flush_stage_ref(mut out, stage, mut slen)
+                        }
+                        let t = (w | (w >> 8)) & 0x0000ffff0000ffffu64
+                        let packed: u32 = int.truncate(t | (t >> 16))
+                        inline.set_word_le(mut stage, slen, packed)
+                        slen += 4
+                        i += 8
+                    }
+                }
                 continue
             }
-            let u0: u16 = int.widen(b0)
-            let u1: u16 = int.widen(b1)
-            let unit: u16 = u0 | (u1 << 8)
             if d.high_surrogate == 0 && (unit < 0xD800 || unit > 0xDFFF) {
-                push_utf8_bytes(mut buf, int.widen(unit))
-            } else if let Error(
-                e,
-            ) = decode_utf16_unit_bytes(mut d, unit, base_offset + (i - start), mut buf) {
-                flush_utf8_bytes(mut out, buf)
-                return Error(e)
+                if slen > 2044 {
+                    flush_stage_ref(mut out, stage, mut slen)
+                }
+                let cp: u32 = int.widen(unit)
+                if cp < 0x800 {
+                    stage[slen] = int.truncate(0xC0 | (cp >> 6))
+                    stage[slen + 1] = int.truncate(0x80 | (cp & 0x3F))
+                    slen += 2
+                } else {
+                    stage[slen] = int.truncate(0xE0 | (cp >> 12))
+                    stage[slen + 1] = int.truncate(0x80 | ((cp >> 6) & 0x3F))
+                    stage[slen + 2] = int.truncate(0x80 | (cp & 0x3F))
+                    slen += 3
+                }
+            } else {
+                decode_utf16_unit_staged(
+                    mut d,
+                    unit,
+                    base_offset + (i - start),
+                    mut stage,
+                    mut slen,
+                    mut out,
+                )?
             }
             i += 2
         }
     } else {
+        let mask_be: Simd[u8, 16] = simd.from(UTF16BE_ASCII_MASK)
         while i + 1 < end {
-            let b0 = src[i]
-            let b1 = src[i + 1]
-            if d.high_surrogate == 0 && b0 == 0 && b1 < 0x80 {
-                list.push(mut buf, b1)
+            let unit: u16 = list.word_be(src, i)
+            if d.high_surrogate == 0 && unit < 0x80 {
+                if slen >= 2048 {
+                    flush_stage_ref(mut out, stage, mut slen)
+                }
+                stage[slen] = int.truncate(unit)
+                slen += 1
                 i += 2
+                if i + 8 <= end && (list.word_be::[u64](src, i) & 0xff80ff80ff80ff80u64) == 0 {
+                    while i + 32 <= end {
+                        let v0: Simd[u8, 16] = list.lanes(src, i)
+                        let v1: Simd[u8, 16] = list.lanes(src, i + 16)
+                        if simd.any((v0 | v1) & mask_be) {
+                            break
+                        }
+                        if slen > 2032 {
+                            flush_stage_ref(mut out, stage, mut slen)
+                        }
+                        let packed: Simd[
+                            u8,
+                            16,
+                        ] = simd.shuffle(
+                            v0,
+                            v1,
+                            [1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31],
+                        )
+                        inline.set_lanes(mut stage, slen, packed)
+                        slen += 16
+                        i += 32
+                    }
+                    while i + 8 <= end {
+                        let w: u64 = list.word_be(src, i)
+                        if (w & 0xff80ff80ff80ff80u64) != 0 {
+                            break
+                        }
+                        if slen > 2044 {
+                            flush_stage_ref(mut out, stage, mut slen)
+                        }
+                        let t = (w | (w >> 8)) & 0x0000ffff0000ffffu64
+                        let packed: u32 = int.truncate(t | (t >> 16))
+                        inline.set_word_be(mut stage, slen, packed)
+                        slen += 4
+                        i += 8
+                    }
+                }
                 continue
             }
-            let u0: u16 = int.widen(b0)
-            let u1: u16 = int.widen(b1)
-            let unit: u16 = (u0 << 8) | u1
             if d.high_surrogate == 0 && (unit < 0xD800 || unit > 0xDFFF) {
-                push_utf8_bytes(mut buf, int.widen(unit))
-            } else if let Error(
-                e,
-            ) = decode_utf16_unit_bytes(mut d, unit, base_offset + (i - start), mut buf) {
-                flush_utf8_bytes(mut out, buf)
-                return Error(e)
+                if slen > 2044 {
+                    flush_stage_ref(mut out, stage, mut slen)
+                }
+                let cp: u32 = int.widen(unit)
+                if cp < 0x800 {
+                    stage[slen] = int.truncate(0xC0 | (cp >> 6))
+                    stage[slen + 1] = int.truncate(0x80 | (cp & 0x3F))
+                    slen += 2
+                } else {
+                    stage[slen] = int.truncate(0xE0 | (cp >> 12))
+                    stage[slen + 1] = int.truncate(0x80 | ((cp >> 6) & 0x3F))
+                    stage[slen + 2] = int.truncate(0x80 | (cp & 0x3F))
+                    slen += 3
+                }
+            } else {
+                decode_utf16_unit_staged(
+                    mut d,
+                    unit,
+                    base_offset + (i - start),
+                    mut stage,
+                    mut slen,
+                    mut out,
+                )?
             }
             i += 2
         }
     }
 
-    flush_utf8_bytes(mut out, buf)
+    flush_stage_ref(mut out, stage, mut slen)
 
     if i < end {
         d.pending_buf[0] = src[i]
@@ -476,19 +624,23 @@ fn decode_utf16_span(
     Ok(())
 }
 
-fn decode_utf32_word_bytes(
+fn decode_utf32_word_staged(
     mut d: Decoder,
     cp: u32,
     unit_offset: u64,
-    mut buf: Bytes,
+    mut stage: Inline[u8, 2048],
+    mut slen: u64,
+    mut out: String,
 ) -> Result[(), Error] {
     if cp >= 0xD800 && cp <= 0xDFFF {
+        flush_stage_ref(mut out, stage, mut slen)
         return fail(mut d, LoneSurrogate, unit_offset, 4)
     }
     if cp > 0x10FFFF {
+        flush_stage_ref(mut out, stage, mut slen)
         return fail(mut d, InvalidByte, unit_offset, 4)
     }
-    push_utf8_bytes(mut buf, cp)
+    stage_cp(mut stage, mut slen, cp, mut out)
     Ok(())
 }
 
@@ -502,7 +654,9 @@ fn decode_utf32_span(
     mut out: String,
 ) -> Result[(), Error] {
     let mut i = start
-    let mut buf: Bytes = list.with_capacity((end - start) / 2 + 4)
+    let mut stage: Inline[u8, 2048] = [0; 2048]
+    let mut slen = 0u64
+
     if d.pending_len > 0 {
         while i < end && d.pending_len < 4 {
             let idx: u64 = int.widen(d.pending_len)
@@ -513,77 +667,104 @@ fn decode_utf32_span(
         if d.pending_len < 4 {
             return Ok(())
         }
-        let b0: u32 = int.widen(d.pending_buf[0])
-        let b1: u32 = int.widen(d.pending_buf[1])
-        let b2: u32 = int.widen(d.pending_buf[2])
-        let b3: u32 = int.widen(d.pending_buf[3])
         let cp: u32 = if le {
-            b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+            inline.word_le(d.pending_buf, 0)
         } else {
-            (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+            inline.word_be(d.pending_buf, 0)
         }
         d.pending_len = 0
-        if let Error(e) = decode_utf32_word_bytes(mut d, cp, d.pending_offset, mut buf) {
-            flush_utf8_bytes(mut out, buf)
-            return Error(e)
-        }
+        decode_utf32_word_staged(mut d, cp, d.pending_offset, mut stage, mut slen, mut out)?
     }
 
     if le {
         while i + 3 < end {
-            let b0 = src[i]
-            let b1 = src[i + 1]
-            let b2 = src[i + 2]
-            let b3 = src[i + 3]
-            if b1 == 0 && b2 == 0 && b3 == 0 && b0 < 0x80 {
-                list.push(mut buf, b0)
+            let cp: u32 = list.word_le(src, i)
+            if cp < 0x80 {
+                if slen >= 2048 {
+                    flush_stage_ref(mut out, stage, mut slen)
+                }
+                stage[slen] = int.truncate(cp)
+                slen += 1
                 i += 4
+                while i + 16 <= end {
+                    let w0: u64 = list.word_le(src, i)
+                    let w1: u64 = list.word_le(src, i + 8)
+                    if ((w0 | w1) & 0xffffff80ffffff80u64) != 0 {
+                        break
+                    }
+                    if slen > 2044 {
+                        flush_stage_ref(mut out, stage, mut slen)
+                    }
+                    let packed: u32 = int.truncate(w0 & 0xff)
+                        | (int.truncate((w0 >> 32) & 0xff) << 8)
+                        | (int.truncate(w1 & 0xff) << 16)
+                        | (int.truncate((w1 >> 32) & 0xff) << 24)
+                    inline.set_word_le(mut stage, slen, packed)
+                    slen += 4
+                    i += 16
+                }
                 continue
             }
-            let u0: u32 = int.widen(b0)
-            let u1: u32 = int.widen(b1)
-            let u2: u32 = int.widen(b2)
-            let u3: u32 = int.widen(b3)
-            let cp: u32 = u0 | (u1 << 8) | (u2 << 16) | (u3 << 24)
             if cp < 0xD800 || (cp > 0xDFFF && cp <= 0x10FFFF) {
-                push_utf8_bytes(mut buf, cp)
-            } else if let Error(
-                e,
-            ) = decode_utf32_word_bytes(mut d, cp, base_offset + (i - start), mut buf) {
-                flush_utf8_bytes(mut out, buf)
-                return Error(e)
+                stage_cp(mut stage, mut slen, cp, mut out)
+            } else {
+                decode_utf32_word_staged(
+                    mut d,
+                    cp,
+                    base_offset + (i - start),
+                    mut stage,
+                    mut slen,
+                    mut out,
+                )?
             }
             i += 4
         }
     } else {
         while i + 3 < end {
-            let b0 = src[i]
-            let b1 = src[i + 1]
-            let b2 = src[i + 2]
-            let b3 = src[i + 3]
-            if b0 == 0 && b1 == 0 && b2 == 0 && b3 < 0x80 {
-                list.push(mut buf, b3)
+            let cp: u32 = list.word_be(src, i)
+            if cp < 0x80 {
+                if slen >= 2048 {
+                    flush_stage_ref(mut out, stage, mut slen)
+                }
+                stage[slen] = int.truncate(cp)
+                slen += 1
                 i += 4
+                while i + 16 <= end {
+                    let w0: u64 = list.word_be(src, i)
+                    let w1: u64 = list.word_be(src, i + 8)
+                    if ((w0 | w1) & 0xffffff80ffffff80u64) != 0 {
+                        break
+                    }
+                    if slen > 2044 {
+                        flush_stage_ref(mut out, stage, mut slen)
+                    }
+                    let packed: u32 = int.truncate((w0 >> 32) & 0xff)
+                        | (int.truncate(w0 & 0xff) << 8)
+                        | (int.truncate((w1 >> 32) & 0xff) << 16)
+                        | (int.truncate(w1 & 0xff) << 24)
+                    inline.set_word_le(mut stage, slen, packed)
+                    slen += 4
+                    i += 16
+                }
                 continue
             }
-            let u0: u32 = int.widen(b0)
-            let u1: u32 = int.widen(b1)
-            let u2: u32 = int.widen(b2)
-            let u3: u32 = int.widen(b3)
-            let cp: u32 = (u0 << 24) | (u1 << 16) | (u2 << 8) | u3
             if cp < 0xD800 || (cp > 0xDFFF && cp <= 0x10FFFF) {
-                push_utf8_bytes(mut buf, cp)
-            } else if let Error(
-                e,
-            ) = decode_utf32_word_bytes(mut d, cp, base_offset + (i - start), mut buf) {
-                flush_utf8_bytes(mut out, buf)
-                return Error(e)
+                stage_cp(mut stage, mut slen, cp, mut out)
+            } else {
+                decode_utf32_word_staged(
+                    mut d,
+                    cp,
+                    base_offset + (i - start),
+                    mut stage,
+                    mut slen,
+                    mut out,
+                )?
             }
             i += 4
         }
     }
 
-    flush_utf8_bytes(mut out, buf)
+    flush_stage_ref(mut out, stage, mut slen)
 
     if i < end {
         d.pending_offset = base_offset + (i - start)
@@ -608,30 +789,71 @@ fn decode_single_byte_span(
     mut out: String,
 ) -> Result[(), Error] {
     let mut i = start
-    while i < end {
-        let run = i
-        while i < end && src[i] < 0x80 {
-            i += 1
+    if end - i >= 128 {
+        let mut scan = i
+        while scan + 8 <= end && (list.word_le::[u64](src, scan) & 0x8080808080808080u64) == 0 {
+            scan += 8
         }
-        if i > run {
-            let valid = option.unwrap(string.view_utf8(list.slice(src, run, i)))
-            string.push(mut out, valid)
+        while scan < end && src[scan] < 0x80 {
+            scan += 1
+        }
+        if scan - i >= 128 {
+            string.push(mut out, option.unwrap(string.view_utf8(list.slice(src, i, scan))))
+            i = scan
+        }
+    }
+    let mut stage: Inline[u8, 2048] = [0; 2048]
+    let mut slen = 0u64
+    while i < end {
+        while i + 8 <= end {
+            let w: u64 = list.word_le(src, i)
+            if (w & 0x8080808080808080u64) != 0 {
+                break
+            }
+            if slen > 2040 {
+                flush_stage_ref(mut out, stage, mut slen)
+            }
+            inline.set_word_le(mut stage, slen, w)
+            slen += 8
+            i += 8
+        }
+        while i < end && src[i] < 0x80 {
+            if slen >= 2048 {
+                flush_stage_ref(mut out, stage, mut slen)
+            }
+            stage[slen] = src[i]
+            slen += 1
+            i += 1
         }
         if i < end {
             let b = src[i]
-            let cp: u32 = if windows1252 && b < 0xA0 {
-                let mapped = CP1252_HIGH[int.widen(b - 0x80)]
-                if mapped == 0 {
+            if slen > 2044 {
+                flush_stage_ref(mut out, stage, mut slen)
+            }
+            if windows1252 && b < 0xA0 {
+                let entry = CP1252_UTF8[int.widen(b - 0x80)]
+                if entry == 0 {
+                    flush_stage_ref(mut out, stage, mut slen)
                     return fail(mut d, InvalidByte, base_offset + (i - start), 1)
                 }
-                mapped
+                let nbytes = entry >> 24
+                stage[slen] = int.truncate(entry >> 16)
+                stage[slen + 1] = int.truncate(entry >> 8)
+                if nbytes == 3 {
+                    stage[slen + 2] = int.truncate(entry)
+                    slen += 3
+                } else {
+                    slen += 2
+                }
             } else {
-                int.widen(b)
+                stage[slen] = 0xC0 | (b >> 6)
+                stage[slen + 1] = 0x80 | (b & 0x3F)
+                slen += 2
             }
-            string.push_char(mut out, option.unwrap(char.from_u32(cp)))
             i += 1
         }
     }
+    flush_stage_ref(mut out, stage, mut slen)
     Ok(())
 }
 
@@ -666,13 +888,9 @@ fn resolve_bom(mut d: Decoder, enc: Encoding, bom_bytes: u8, mut out: String) ->
     if replay_start >= replay_end {
         return Ok(())
     }
-    let mut replay: Bytes = list.with_capacity(replay_end - replay_start)
-    let mut k = replay_start
-    while k < replay_end {
-        list.push(mut replay, d.bom_buf[k])
-        k += 1
-    }
-    decode_span(mut d, replay, 0, list.len(replay), replay_start, mut out)
+    let snap = d.bom_buf
+    let replay = bytebuf.view_inline(snap, replay_start, replay_end)
+    decode_span(mut d, replay, 0, replay_end - replay_start, replay_start, mut out)
 }
 
 /// Feeds the next chunk of input bytes and appends decoded UTF-8 scalars to `out`.

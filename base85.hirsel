@@ -2,92 +2,278 @@
 
 pub type Error: key + send = InvalidDigit | InvalidLength | InvalidFrame | Overflow | NonCanonical
 
-fn z85() -> Bytes {
-    b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#"
+const Z85_BYTES: Inline[
+    u8,
+    85,
+] = [
+    b'0',
+    b'1',
+    b'2',
+    b'3',
+    b'4',
+    b'5',
+    b'6',
+    b'7',
+    b'8',
+    b'9',
+    b'a',
+    b'b',
+    b'c',
+    b'd',
+    b'e',
+    b'f',
+    b'g',
+    b'h',
+    b'i',
+    b'j',
+    b'k',
+    b'l',
+    b'm',
+    b'n',
+    b'o',
+    b'p',
+    b'q',
+    b'r',
+    b's',
+    b't',
+    b'u',
+    b'v',
+    b'w',
+    b'x',
+    b'y',
+    b'z',
+    b'A',
+    b'B',
+    b'C',
+    b'D',
+    b'E',
+    b'F',
+    b'G',
+    b'H',
+    b'I',
+    b'J',
+    b'K',
+    b'L',
+    b'M',
+    b'N',
+    b'O',
+    b'P',
+    b'Q',
+    b'R',
+    b'S',
+    b'T',
+    b'U',
+    b'V',
+    b'W',
+    b'X',
+    b'Y',
+    b'Z',
+    b'.',
+    b'-',
+    b':',
+    b'+',
+    b'=',
+    b'^',
+    b'!',
+    b'/',
+    b'*',
+    b'?',
+    b'&',
+    b'<',
+    b'>',
+    b'(',
+    b')',
+    b'[',
+    b']',
+    b'{',
+    b'}',
+    b'@',
+    b'%',
+    b'$',
+    b'#',
+]
+
+const Z85_DECODE: Inline[u8, 256] = make_z85_decode()
+
+const ASCII85_DECODE: Inline[u8, 256] = make_ascii85_decode()
+
+fn make_z85_decode() -> Inline[u8, 256] noalloc {
+    let mut table: Inline[u8, 256] = [255; 256]
+    for i in 0u8 .. 85 {
+        table[Z85_BYTES[i]] = i
+    }
+    table
 }
 
-fn render(data: Bytes, adobe: bool, framed: bool) -> String {
-    let table = z85()
-    let mut out: Bytes = list.new()
-    if framed {
-        list.append(mut out, b"<~")
+fn make_ascii85_decode() -> Inline[u8, 256] noalloc {
+    let mut table: Inline[u8, 256] = [255; 256]
+    for i in 0u8 .. 85 {
+        table[33 + i] = i
     }
-    let mut i = 0u64
-    while i < list.len(data) {
-        let mut word = 0u64
-        let mut count = 0u64
-        for _ in 0u64 .. 4 {
-            word <<= 8
-            if i < list.len(data) {
-                word |= int.widen(data[i])
-                i += 1
-                count += 1
-            }
-        }
-        if adobe && word == 0 && count == 4 {
-            list.push(mut out, b'z')
-        } else {
-            let mut divisor = 52200625u64
-            for _ in 0u64 .. count + 1 {
-                let d = word / divisor % 85
-                let b = if adobe {
-                    int.narrow(33 + d)
-                } else {
-                    table[d]
-                }
-                list.push(mut out, b)
-                divisor /= 85
-            }
-        }
-    }
-    if framed {
-        list.append(mut out, b"~>")
-    }
-    result.unwrap(string.from_utf8(take out))
-}
-
-fn emit(mut out: Bytes, word: u64, count: u64) -> Result[(), Error] {
-    if word > 0xffffffff {
-        return Error(Overflow)
-    }
-    for i in 0u64 .. count {
-        list.push(mut out, int.narrow((word >> (24 - i * 8)) & 255))
-    }
-    Ok(())
+    table[0] = 253
+    table[9] = 253
+    table[10] = 253
+    table[12] = 253
+    table[13] = 253
+    table[32] = 253
+    table[b'z'] = 254
+    table
 }
 
 pub fn encode_z85(data: Bytes) -> Result[String, Error] {
-    if list.len(data) % 4 != 0 {
+    let n = list.len(data)
+    if n % 4 != 0 {
         return Error(InvalidLength)
     }
-    Ok(render(data, false, false))
+    let out_len = (n / 4) * 5
+    let mut out: Bytes = list.with_capacity(out_len)
+    list.fill(mut out, out_len, 0)
+    let mut src = 0u64
+    let mut dst = 0u64
+    while src < n {
+        let word: u32 = list.word_be(data, src)
+        let q1 = word / 85
+        let d4 = word - q1 * 85
+        let q2 = q1 / 85
+        let d3 = q1 - q2 * 85
+        let q3 = q2 / 85
+        let d2 = q2 - q3 * 85
+        let d0 = q3 / 85
+        let d1 = q3 - d0 * 85
+        let w: u32 = int.widen(Z85_BYTES[int.widen(d0)])
+            | (int.widen(Z85_BYTES[int.widen(d1)]) << 8)
+            | (int.widen(Z85_BYTES[int.widen(d2)]) << 16)
+            | (int.widen(Z85_BYTES[int.widen(d3)]) << 24)
+        list.set_word_le(mut out, dst, w)
+        out[dst + 4] = Z85_BYTES[int.widen(d4)]
+        src += 4
+        dst += 5
+    }
+    Ok(result.unwrap(string.from_utf8(take out)))
 }
 
 pub fn decode_z85(text: String) -> Result[Bytes, Error] {
-    if string.byte_len(text) % 5 != 0 {
+    let raw = string.as_bytes(text)
+    let n = list.len(raw)
+    if n % 5 != 0 {
         return Error(InvalidLength)
     }
-    let table = z85()
-    let mut out: Bytes = list.new()
-    let mut word = 0u64
-    let mut count = 0u64
-    for b in string.as_bytes(text) {
-        let Some(d) = list.find_byte(table, 0, 85, b) else {
+    let out_len = (n / 5) * 4
+    let mut out: Bytes = list.with_capacity(out_len)
+    list.fill(mut out, out_len, 0)
+    let mut src = 0u64
+    let mut dst = 0u64
+    while src < n {
+        let v0 = Z85_DECODE[raw[src]]
+        let v1 = Z85_DECODE[raw[src + 1]]
+        let v2 = Z85_DECODE[raw[src + 2]]
+        let v3 = Z85_DECODE[raw[src + 3]]
+        let v4 = Z85_DECODE[raw[src + 4]]
+        if ((v0 | v1 | v2) | (v3 | v4)) >= 128 {
             return Error(InvalidDigit)
         }
-        word = word * 85 + d
-        count += 1
-        if count == 5 {
-            emit(mut out, word, 4)?
-            count = 0
-            word = 0
+        let word: u64 = (
+            ((int.widen(v0) * 85 + int.widen(v1)) * 85 + int.widen(v2)) * 85 + int.widen(v3)
+        )
+            * 85
+            + int.widen(v4)
+        if word > 0xffffffff {
+            return Error(Overflow)
         }
+        list.set_word_be(mut out, dst, int.truncate::[u64, u32](word))
+        src += 5
+        dst += 4
     }
     Ok(take out)
 }
 
 pub fn encode_ascii85(data: Bytes, framed: bool) -> String {
-    render(data, true, framed)
+    let n = list.len(data)
+    let full = n / 4
+    let rem = n % 4
+    let cap = full * 5
+        + if rem == 0 {
+            0u64
+        } else {
+            rem + 1
+        }
+        + if framed {
+            4u64
+        } else {
+            0u64
+        }
+    let mut out: Bytes = list.with_capacity(cap)
+    list.fill(mut out, cap, 0)
+    let mut dst = 0u64
+    if framed {
+        out[0] = b'<'
+        out[1] = b'~'
+        dst = 2
+    }
+    let full_end = full * 4
+    let mut src = 0u64
+    while src < full_end {
+        let word: u32 = list.word_be(data, src)
+        if word == 0 {
+            out[dst] = b'z'
+            dst += 1
+        } else {
+            let q1 = word / 85
+            let d4 = word - q1 * 85
+            let q2 = q1 / 85
+            let d3 = q1 - q2 * 85
+            let q3 = q2 / 85
+            let d2 = q2 - q3 * 85
+            let d0 = q3 / 85
+            let d1 = q3 - d0 * 85
+            let w: u32 = (d0 + 33) | ((d1 + 33) << 8) | ((d2 + 33) << 16) | ((d3 + 33) << 24)
+            list.set_word_le(mut out, dst, w)
+            out[dst + 4] = int.truncate(d4 + 33)
+            dst += 5
+        }
+        src += 4
+    }
+    if rem != 0 {
+        let mut word = 0u32
+        for k in 0u64 .. rem {
+            word |= int.widen::[u8, u32](data[src + k]) << int.narrow((3 - k) * 8)
+        }
+        let q1 = word / 85
+        let q2 = q1 / 85
+        let d3 = q1 - q2 * 85
+        let q3 = q2 / 85
+        let d2 = q2 - q3 * 85
+        let d0 = q3 / 85
+        let d1 = q3 - d0 * 85
+        out[dst] = int.truncate(d0 + 33)
+        out[dst + 1] = int.truncate(d1 + 33)
+        dst += 2
+        if rem >= 2 {
+            out[dst] = int.truncate(d2 + 33)
+            dst += 1
+            if rem == 3 {
+                out[dst] = int.truncate(d3 + 33)
+                dst += 1
+            }
+        }
+    }
+    if framed {
+        out[dst] = b'~'
+        out[dst + 1] = b'>'
+        dst += 2
+    }
+    list.truncate(mut out, dst)
+    result.unwrap(string.from_utf8(take out))
+}
+
+fn emit_tail(mut out: Bytes, word: u64, count: u64) -> Result[(), Error] {
+    if word > 0xffffffff {
+        return Error(Overflow)
+    }
+    for i in 0u64 .. count {
+        list.push(mut out, int.truncate((word >> (24 - i * 8)) & 255))
+    }
+    Ok(())
 }
 
 /// Accepts bare or framed text. A full zero tuple must use z, a partial one must use digits.
@@ -106,39 +292,66 @@ pub fn decode_ascii85(text: String) -> Result[Bytes, Error] {
         return Error(InvalidFrame)
     }
     let raw = list.slice(all, lo, hi)
-    let mut out: Bytes = list.new()
+    let raw_len = list.len(raw)
+    let mut out: Bytes = list.with_capacity((raw_len / 5) * 4 + 4)
     let mut word = 0u64
     let mut count = 0u64
-    for b in raw {
-        if b == 0 || b == 9 || b == 10 || b == 12 || b == 13 || b == 32 {
-            continue
+    let mut src = 0u64
+    while src < raw_len {
+        if count == 0 && src + 5 <= raw_len {
+            let v0 = ASCII85_DECODE[raw[src]]
+            let v1 = ASCII85_DECODE[raw[src + 1]]
+            let v2 = ASCII85_DECODE[raw[src + 2]]
+            let v3 = ASCII85_DECODE[raw[src + 3]]
+            let v4 = ASCII85_DECODE[raw[src + 4]]
+            if ((v0 | v1 | v2) | (v3 | v4)) < 128 {
+                let w: u64 = (
+                    ((int.widen(v0) * 85 + int.widen(v1)) * 85 + int.widen(v2)) * 85 + int.widen(v3)
+                )
+                    * 85
+                    + int.widen(v4)
+                if w == 0 {
+                    return Error(NonCanonical)
+                }
+                if w > 0xffffffff {
+                    return Error(Overflow)
+                }
+                list.put_word_be(mut out, int.truncate::[u64, u32](w))
+                src += 5
+                continue
+            }
         }
-        if b == b'z' {
+        let d = ASCII85_DECODE[raw[src]]
+        src += 1
+        if d < 128 {
+            word = word * 85 + int.widen(d)
+            count += 1
+            if count == 5 {
+                if word == 0 {
+                    return Error(NonCanonical)
+                }
+                if word > 0xffffffff {
+                    return Error(Overflow)
+                }
+                list.put_word_be(mut out, int.truncate::[u64, u32](word))
+                word = 0
+                count = 0
+            }
+        } else if d == 253 {
+            continue
+        } else if d == 254 {
             if count != 0 {
                 return Error(InvalidDigit)
             }
-            emit(mut out, 0, 4)?
-            continue
-        }
-        if b < 33 || b > 117 {
+            list.put_word_be(mut out, 0u32)
+        } else {
             return Error(InvalidDigit)
-        }
-        word = word * 85 + int.widen(b - 33)
-        count += 1
-        if count == 5 {
-            if word == 0 {
-                return Error(NonCanonical)
-            }
-            emit(mut out, word, 4)?
-            word = 0
-            count = 0
         }
     }
     if count == 1 {
         return Error(InvalidLength)
     }
     if count > 1 {
-        // Fill missing digits with u, then require the zero-extended bytes to give the same prefix.
         let mut scale = 1u64
         for _ in count .. 5 {
             scale *= 85
@@ -151,7 +364,7 @@ pub fn decode_ascii85(text: String) -> Result[Bytes, Error] {
         if ((filled >> bits) << bits) / scale != word {
             return Error(NonCanonical)
         }
-        emit(mut out, filled, count - 1)?
+        emit_tail(mut out, filled, count - 1)?
     }
     Ok(take out)
 }
