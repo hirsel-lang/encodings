@@ -31,8 +31,52 @@ pub fn convert_bits(data: Bytes, src: u64, dst: u64, pad: bool) -> Result[Bytes,
     }
 }
 
-fn alphabet() -> Bytes {
-    b"qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+const DIGITS: Inline[
+    u8,
+    32,
+] = [
+    b'q',
+    b'p',
+    b'z',
+    b'r',
+    b'y',
+    b'9',
+    b'x',
+    b'8',
+    b'g',
+    b'f',
+    b'2',
+    b't',
+    b'v',
+    b'd',
+    b'w',
+    b'0',
+    b's',
+    b'3',
+    b'j',
+    b'n',
+    b'5',
+    b'4',
+    b'k',
+    b'h',
+    b'c',
+    b'e',
+    b'6',
+    b'm',
+    b'u',
+    b'a',
+    b'7',
+    b'l',
+]
+
+const DECODE: Inline[u8, 128] = decode_table()
+
+fn decode_table() -> Inline[u8, 128] noalloc {
+    let mut table: Inline[u8, 128] = [255; 128]
+    for i in 0u8 .. 32 {
+        table[DIGITS[i]] = i
+    }
+    table
 }
 
 fn residue(variant: Variant) -> u64 {
@@ -81,7 +125,7 @@ fn lowercase(raw: Bytes, end_hrp: u64) -> Result[Bytes, Error] {
     }
     let mut lower = false
     let mut upper = false
-    let mut out: Bytes = list.new()
+    let mut out: Bytes = list.with_capacity(list.len(raw))
     for i in 0u64 .. list.len(raw) {
         let b = raw[i]
         if i < end_hrp && (b < 33 || b > 126) {
@@ -103,6 +147,10 @@ fn lowercase(raw: Bytes, end_hrp: u64) -> Result[Bytes, Error] {
     Ok(take out)
 }
 
+pkg fn fits(hrp: u64, data: u64, limit: u64) -> bool noalloc {
+    limit >= 7 && hrp <= limit - 7 && data <= limit - 7 - hrp
+}
+
 pub fn encode(hrp: String, data: Bytes, variant: Variant) -> Result[String, Error] {
     encode_limit(hrp, data, variant, 90)
 }
@@ -114,26 +162,25 @@ pub fn encode_limit(
     variant: Variant,
     limit: u64,
 ) -> Result[String, Error] {
-    if string.byte_len(hrp) + list.len(data) + 7 > limit {
+    if !fits(string.byte_len(hrp), list.len(data), limit) {
         return Error(TooLong)
     }
     let mut out = lowercase(string.as_bytes(hrp), string.byte_len(hrp))?
     let mut state = start(out)
     list.push(mut out, b'1')
-    let digits = alphabet()
     for word in data {
         if word > 31 {
             return Error(InvalidDigit)
         }
         state = step(state, word)
-        list.push(mut out, digits[int.widen(word)])
+        list.push(mut out, DIGITS[word])
     }
     for _ in 0u64 .. 6 {
         state = step(state, 0)
     }
     state ^= residue(variant)
     for i in 0u64 .. 6 {
-        list.push(mut out, digits[(state >> (25 - i * 5)) & 31])
+        list.push(mut out, DIGITS[(state >> (25 - i * 5)) & 31])
     }
     Ok(result.unwrap(string.from_utf8(take out)))
 }
@@ -161,13 +208,13 @@ pub fn decode_bytes(raw: Bytes, limit: u64) -> Result[Decoded, Error] {
     }
     let mut buf = lowercase(raw, sep - 1)?
     let mut state = start(list.slice(buf, 0, sep - 1))
-    let digits = alphabet()
-    let mut data: Bytes = list.new()
+    let mut data: Bytes = list.with_capacity(n - sep - 6)
     for i in sep .. n {
-        let Some(d) = list.find_byte(digits, 0, 32, buf[i]) else {
+        let b = buf[i]
+        if b >= 128 || DECODE[b] == 255 {
             return Error(InvalidDigit)
         }
-        let word: u8 = int.narrow(d)
+        let word = DECODE[b]
         state = step(state, word)
         if i < n - 6 {
             list.push(mut data, word)

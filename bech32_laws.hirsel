@@ -355,3 +355,73 @@ fn bech32_long_data() -> Result[(), ()] {
     }
     Ok(())
 }
+
+@test
+fn bech32_length_matches_checked_addition() -> Result[(), ()] {
+    let max = 0xffffffffffffffffu64
+    let bounds: List[u64] = [0u64, 1, 6, 7, 8, 83, 89, 90, max / 2, max - 8, max - 7, max - 1, max]
+    for hrp in bounds {
+        for data in bounds {
+            for limit in bounds {
+                let mut expected = false
+                if let Some(n) = int.checked_add(hrp, data) {
+                    if let Some(size) = int.checked_add(n, 7) {
+                        expected = size <= limit
+                    }
+                }
+                assert(bech32.fits(hrp, data, limit) == expected)
+            }
+        }
+    }
+    for limit in 0u64 .. 10 {
+        assert(
+            result.err(bech32.encode_limit("bc", b"\x00", bech32.Bech32m, limit))
+                == Some(bech32.TooLong),
+        )
+    }
+    assert(
+        bech32.encode_limit("bc", b"\x00", bech32.Bech32m, 10)
+            == bech32.encode_limit("bc", b"\x00", bech32.Bech32m, max),
+    )
+    Ok(())
+}
+
+@test
+fn bech32_wire_digit_oracle_all_bytes() -> Result[(), ()] {
+    let digits = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+    for i in 0u64 .. 256 {
+        let b: u8 = int.narrow(i)
+        let lower = if b >= b'A' && b <= b'Z' {
+            b + 32
+        } else {
+            b
+        }
+        if let Some(word) = list.find_byte(digits, 0, 32, lower) {
+            let data: Bytes = [int.narrow(word)]
+            for variant in [bech32.Bech32, bech32.Bech32m] {
+                let wire = result.unwrap(bech32.encode("0", data, variant))
+                let mut raw = clone(string.as_bytes(wire))
+                assert(raw[2] == lower)
+                if b != lower {
+                    for j in 2u64 .. list.len(raw) {
+                        if raw[j] >= b'a' && raw[j] <= b'z' {
+                            raw[j] -= 32
+                        }
+                    }
+                }
+                let decoded = result.unwrap(bech32.decode_bytes(raw, 90))
+                assert(decoded.data == data && decoded.variant == variant)
+            }
+        } else {
+            let mut raw = b"010000000"
+            raw[8] = b
+            let expected = if b == b'1' {
+                bech32.InvalidLength
+            } else {
+                bech32.InvalidDigit
+            }
+            assert(result.err(bech32.decode_bytes(raw, 90)) == Some(expected))
+        }
+    }
+    Ok(())
+}

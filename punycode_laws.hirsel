@@ -118,3 +118,88 @@ fn punycode_long_text() -> Result[(), ()] {
     puny(wide, wide_want)
     Ok(())
 }
+
+fn random_punycode(size: u64, nonbasic: u64, seed: u64) {
+    let mut state = seed
+    let mut left = nonbasic
+    let mut points: List[u64] = list.new()
+    let mut text = string.new()
+    let mut prefix: Bytes = list.new()
+    for i in 0u64 .. size {
+        state = int.wrapping_add(int.wrapping_mul(state, 6364136223846793005), 1442695040888963407)
+        let mut cp = 0u64
+        if (state >> 32) % (size - i) < left {
+            left -= 1
+            if seed <= 1 {
+                cp = 128 + (state >> 24) % (8 + seed)
+            } else if state % 5 == 0 {
+                cp = 0x10ffff
+            } else {
+                cp = 128 + state % (0x110000 - 128 - 0x800)
+                if cp >= 0xd800 {
+                    cp += 0x800
+                }
+            }
+        } else {
+            cp = (state >> 16) % 128
+            list.push(mut prefix, int.narrow(cp))
+        }
+        list.push(mut points, cp)
+        string.push_char(mut text, option.unwrap(char.from_u32(int.narrow(cp))))
+    }
+    let basic = list.len(prefix)
+    if basic > 0 {
+        list.push(mut prefix, b'-')
+    }
+    let wire = result.unwrap(punycode.encode_flat(points, take prefix, basic))
+    puny(text, wire)
+}
+
+@test
+fn punycode_flat_oracle_across_both_thresholds() -> Result[(), ()] {
+    for seed in 0u64 .. 5 {
+        for size in [31u64, 32u64, 33u64, 34u64, 255u64, 256u64, 257u64, 258u64, 513u64] {
+            random_punycode(size, size, seed)
+            random_punycode(size, size / 2, seed)
+        }
+        for count in [1u64, 31u64, 32u64, 33u64, 34u64] {
+            random_punycode(300, count, seed)
+        }
+    }
+    Ok(())
+}
+
+@test
+fn punycode_reverse_ranks_match_flat_insertion() -> Result[(), ()] {
+    for prefix in [0u64, 1u64, 255u64, 256u64, 257u64, 512u64] {
+        let mut points: List[char] = list.new()
+        list.fill(mut points, prefix, '\u{0}')
+        let mut want = clone(points)
+        let mut ranks: List[u64] = list.new()
+        let mut state = prefix
+        for i in 0u64 .. 513 {
+            state = int.wrapping_add(int.wrapping_mul(state, 6364136223846793005), 1)
+            let rank = (state >> 32) % (list.len(points) + 1)
+            let c = option.unwrap(char.from_u32(int.narrow(128 + i)))
+            list.insert(mut want, rank, c)
+            list.push(mut ranks, rank)
+            list.push(mut points, c)
+        }
+        assert(punycode.replay_insertions(points, ranks) == want)
+    }
+    Ok(())
+}
+
+@test
+fn punycode_rejects_bad_deltas_after_large_prefixes() -> Result[(), ()] {
+    for size in [255u64, 256u64, 257u64, 1024u64] {
+        let mut wire = string.new()
+        string.push_repeat(mut wire, "x", size)
+        string.push(mut wire, "-a")
+        assert(result.err(punycode.decode("\(wire)!")) == Some(punycode.InvalidDigit))
+        assert(result.err(punycode.decode("\(wire)9")) == Some(punycode.InvalidDelta))
+        string.push_repeat(mut wire, "9", 40)
+        assert(result.err(punycode.decode(wire)) == Some(punycode.Overflow))
+    }
+    Ok(())
+}

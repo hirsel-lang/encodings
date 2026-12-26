@@ -29,17 +29,24 @@ fn threshold(k: u64, bias: u64) -> u64 {
     }
 }
 
+fn encode_digit(d: u64) -> u8 noalloc {
+    if d < 26 {
+        b'a' + int.narrow(d)
+    } else {
+        b'0' + int.narrow(d - 26)
+    }
+}
+
 fn write_delta(mut out: Bytes, delta: u64, bias: u64) {
-    let digits = b"abcdefghijklmnopqrstuvwxyz0123456789"
     let mut q = delta
     let mut k = 36u64
     loop {
         let t = threshold(k, bias)
         if q < t {
-            list.push(mut out, digits[q])
+            list.push(mut out, encode_digit(q))
             return
         }
-        list.push(mut out, digits[t + (q - t) % (36 - t)])
+        list.push(mut out, encode_digit(t + (q - t) % (36 - t)))
         q = (q - t) / (36 - t)
         k += 36
     }
@@ -47,8 +54,8 @@ fn write_delta(mut out: Bytes, delta: u64, bias: u64) {
 
 /// Preserves basic characters verbatim, omits optional case annotations on encoded scalars.
 pub fn encode(text: String) -> Result[String, Error] {
-    let mut points: List[u64] = list.new()
-    let mut out: Bytes = list.new()
+    let mut points: List[u64] = list.with_capacity(string.byte_len(text))
+    let mut out: Bytes = list.with_capacity(string.byte_len(text) + 1)
     let mut at = 0u64
     while let Some((c, after)) = string.next_scalar(text, at) {
         let cp: u64 = int.widen(char.to_u32(c))
@@ -62,6 +69,34 @@ pub fn encode(text: String) -> Result[String, Error] {
     if basic > 0 {
         list.push(mut out, b'-')
     }
+    if list.len(points) - basic > 32 && needs_index(points) {
+        return encode_indexed(mut points, take out, basic)
+    }
+    encode_flat(points, take out, basic)
+}
+
+fn needs_index(points: List[u64]) -> bool {
+    let mut seen: Inline[u64, 8] = [0; 8]
+    let mut count = 0u64
+    for cp in points {
+        if cp >= 128 {
+            let mut i = 0u64
+            while i < count && seen[i] != cp {
+                i += 1
+            }
+            if i == count {
+                if count == 8 {
+                    return true
+                }
+                seen[count] = cp
+                count += 1
+            }
+        }
+    }
+    false
+}
+
+pkg fn encode_flat(points: List[u64], take out: Bytes, basic: u64) -> Result[String, Error] {
     let mut handled = basic
     let mut n = 128u64
     let mut delta = 0u64
@@ -100,6 +135,70 @@ pub fn encode(text: String) -> Result[String, Error] {
     Ok(result.unwrap(string.from_utf8(take out)))
 }
 
+fn encode_indexed(mut tree: List[u64], take out: Bytes, basic: u64) -> Result[String, Error] {
+    let size = list.len(tree)
+    let mut pending: List[(u64, u64)] = list.with_capacity(size - basic)
+    for i in 0u64 .. size {
+        let cp = tree[i]
+        if cp < 128 {
+            tree[i] = 1
+        } else {
+            list.push(mut pending, (cp, i))
+            tree[i] = 0
+        }
+    }
+    for i in 0u64 .. size {
+        let parent = i | (i + 1)
+        if parent < size {
+            tree[parent] += tree[i]
+        }
+    }
+    list.sort_stable(
+        mut pending,
+        fn(a: (u64, u64), b: (u64, u64)) -> Order {
+            order.compare(a.0, b.0)
+        },
+    )
+    let mut handled = basic
+    let mut n = 128u64
+    let mut cursor = 0u64
+    let mut bias = 72u64
+    for (cp, pos) in pending {
+        let mut rank = 0u64
+        let mut i = pos
+        while i > 0 {
+            rank += tree[i - 1]
+            i &= i - 1
+        }
+        let mut delta = 0u64
+        if cp == n {
+            delta = rank - cursor
+        } else {
+            let gap = cp - n - 1
+            delta = handled + 1 - cursor
+            if gap > (MAX - delta) / (handled + 1) {
+                return Error(Overflow)
+            }
+            delta += gap * (handled + 1)
+            if rank > MAX - delta {
+                return Error(Overflow)
+            }
+            delta += rank
+        }
+        write_delta(mut out, delta, bias)
+        bias = adapt(delta, handled + 1, handled == basic)
+        handled += 1
+        n = cp
+        cursor = rank + 1
+        i = pos
+        while i < size {
+            tree[i] += 1
+            i |= i + 1
+        }
+    }
+    Ok(result.unwrap(string.from_utf8(take out)))
+}
+
 fn digit(b: u8) -> Result[u64, Error] {
     if b >= b'a' && b <= b'z' {
         return Ok(int.widen(b - b'a'))
@@ -120,18 +219,21 @@ fn read_delta(raw: Bytes, mut at: u64, old: u64, bias: u64) -> Result[u64, Error
     while at < list.len(raw) {
         let d = digit(raw[at])?
         at += 1
-        if d > (MAX - value) / weight {
+        let Some(term) = int.checked_mul(d, weight) else {
             return Error(Overflow)
         }
-        value += d * weight
+        let Some(sum) = int.checked_add(value, term) else {
+            return Error(Overflow)
+        }
+        value = sum
         let t = threshold(k, bias)
         if d < t {
             return Ok(value)
         }
-        if weight > MAX / (36 - t) {
+        let Some(next) = int.checked_mul(weight, 36 - t) else {
             return Error(Overflow)
         }
-        weight *= 36 - t
+        weight = next
         k += 36
     }
     Error(InvalidDelta)
@@ -140,7 +242,14 @@ fn read_delta(raw: Bytes, mut at: u64, old: u64, bias: u64) -> Result[u64, Error
 /// Both cases of a digit have the same value. The basic prefix keeps its case.
 pub fn decode(text: String) -> Result[String, Error] {
     let raw = string.as_bytes(text)
-    let mut points: List[char] = list.new()
+    let mut points: List[char] = list.with_capacity(
+        if list.len(raw) <= 256 {
+            list.len(raw)
+        } else {
+            256
+        },
+    )
+    let mut ranks: List[u64] = list.new()
     let mut at = 0u64
     if let Some(pos) = string.rfind(text, "-") {
         if pos == 0 {
@@ -170,14 +279,65 @@ pub fn decode(text: String) -> Result[String, Error] {
         let Some(c) = char.from_u32(int.narrow(n)) else {
             return Error(InvalidScalar)
         }
-        list.insert(mut points, index, c)
+        list.push(mut points, c)
+        if count <= 256 {
+            if index < count - 1 {
+                list.copy_within(mut points, index, index + 1, count - 1 - index)
+                points[index] = c
+            }
+        } else if index < count - 1 || !list.is_empty(ranks) {
+            list.push(mut ranks, index)
+        }
         index += 1
     }
-    let mut out = string.new()
+    if list.len(ranks) > 0 {
+        points = replay_insertions(points, ranks)
+    }
+    let mut out = string.with_capacity(list.len(raw))
     for c in points {
         string.push_char(mut out, c)
     }
     Ok(take out)
+}
+
+pkg fn replay_insertions(points: List[char], ranks: List[u64]) -> List[char] {
+    let size = list.len(points)
+    let mut free: List[u64] = list.with_capacity(size)
+    for i in 1u64 .. size + 1 {
+        list.push(mut free, i - (i & (i - 1)))
+    }
+    let mut ordered: List[char] = list.with_capacity(size)
+    list.fill(mut ordered, size, '\u{0}')
+    let top = 1u64 << (63 - int.widen(int.leading_zeros(size)))
+    let prefix = size - list.len(ranks)
+    let mut i = size
+    while i > prefix {
+        i -= 1
+        let mut rank = ranks[i - prefix]
+        let mut pos = 0u64
+        let mut step = top
+        while step > 0 {
+            let next = pos + step
+            if next <= size {
+                if free[next - 1] <= rank {
+                    rank -= free[next - 1]
+                    pos = next
+                } else {
+                    free[next - 1] -= 1
+                }
+            }
+            step >>= 1
+        }
+        ordered[pos] = points[i]
+    }
+    let mut src = 0u64
+    for pos in 0u64 .. size {
+        if ordered[pos] == '\u{0}' {
+            ordered[pos] = points[src]
+            src += 1
+        }
+    }
+    take ordered
 }
 
 fn ace(label: String) -> bool {
