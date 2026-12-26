@@ -296,6 +296,27 @@ cold fn classify_rfc_error(raw: Bytes, lut: Inline[u8, 256], padding: Padding) -
     InvalidLength
 }
 
+fn decode_block(chunk: u64, lut: Inline[u8, 256]) -> u64 noalloc {
+    let v0 = lut[int.truncate::[u64, u8](chunk)]
+    let v1 = lut[int.truncate::[u64, u8](chunk >> 8)]
+    let v2 = lut[int.truncate::[u64, u8](chunk >> 16)]
+    let v3 = lut[int.truncate::[u64, u8](chunk >> 24)]
+    let v4 = lut[int.truncate::[u64, u8](chunk >> 32)]
+    let v5 = lut[int.truncate::[u64, u8](chunk >> 40)]
+    let v6 = lut[int.truncate::[u64, u8](chunk >> 48)]
+    let v7 = lut[int.truncate::[u64, u8](chunk >> 56)]
+    let high = ((v0 | v1 | v2 | v3) | (v4 | v5 | v6 | v7)) >> 5
+    (int.widen(high) << 40)
+        | (int.widen(v0) << 35)
+        | (int.widen(v1) << 30)
+        | (int.widen(v2) << 25)
+        | (int.widen(v3) << 20)
+        | (int.widen(v4) << 15)
+        | (int.widen(v5) << 10)
+        | (int.widen(v6) << 5)
+        | int.widen(v7)
+}
+
 fn decode_blocks(raw: Bytes, digits_len: u64, lut: Inline[u8, 256]) -> Result[Bytes, Error] {
     let full = digits_len / 8
     let rem = digits_len % 8
@@ -306,14 +327,15 @@ fn decode_blocks(raw: Bytes, digits_len: u64, lut: Inline[u8, 256]) -> Result[By
     let mut src = 0u64
     let mut dst = 0u64
     while src < full_end {
-        let v0 = lut[raw[src]]
-        let v1 = lut[raw[src + 1]]
-        let v2 = lut[raw[src + 2]]
-        let v3 = lut[raw[src + 3]]
-        let v4 = lut[raw[src + 4]]
-        let v5 = lut[raw[src + 5]]
-        let v6 = lut[raw[src + 6]]
-        let v7 = lut[raw[src + 7]]
+        let chunk: u64 = list.word_le(raw, src)
+        let v0 = lut[int.truncate::[u64, u8](chunk)]
+        let v1 = lut[int.truncate::[u64, u8](chunk >> 8)]
+        let v2 = lut[int.truncate::[u64, u8](chunk >> 16)]
+        let v3 = lut[int.truncate::[u64, u8](chunk >> 24)]
+        let v4 = lut[int.truncate::[u64, u8](chunk >> 32)]
+        let v5 = lut[int.truncate::[u64, u8](chunk >> 40)]
+        let v6 = lut[int.truncate::[u64, u8](chunk >> 48)]
+        let v7 = lut[int.truncate::[u64, u8](chunk >> 56)]
         if ((v0 | v1 | v2 | v3) | (v4 | v5 | v6 | v7)) >= 32 {
             return Error(InvalidDigit)
         }
@@ -435,6 +457,70 @@ pub fn encode_crockford(data: Bytes) -> String {
     encode_with(data, CROCKFORD_ENCODE, Unpadded)
 }
 
+fn decode_crockford_hyphens(raw: Bytes, n: u64, lut: Inline[u8, 256]) -> Result[Bytes, Error] {
+    let mut out: Bytes = list.with_capacity((n * 5) / 8)
+    let mut bits = 0u64
+    let mut acc = 0u64
+    let mut src = 0u64
+    while src < n {
+        if bits == 0 {
+            let start = src
+            while src + 8 <= n {
+                let w = decode_block(list.word_le(raw, src), lut)
+                if w >= 1u64 << 40 {
+                    break
+                }
+                list.put_word_be(mut out, int.truncate::[u64, u32](w >> 8))
+                list.push(mut out, int.truncate(w))
+                src += 8
+                if src < n && raw[src] == b'-' {
+                    src += 1
+                }
+            }
+            while src + 9 <= n && raw[src + 4] == b'-' {
+                let lo: u32 = list.word_le(raw, src)
+                let hi: u32 = list.word_le(raw, src + 5)
+                let w = decode_block(int.widen(lo) | (int.widen(hi) << 32), lut)
+                if w >= 1u64 << 40 {
+                    break
+                }
+                list.put_word_be(mut out, int.truncate::[u64, u32](w >> 8))
+                list.push(mut out, int.truncate(w))
+                src += 9
+                if src < n && raw[src] == b'-' {
+                    src += 1
+                }
+            }
+            if src != start {
+                continue
+            }
+        }
+        let b = raw[src]
+        src += 1
+        if b == b'-' {
+            continue
+        }
+        let v = lut[b]
+        if v >= 32 {
+            return Error(InvalidDigit)
+        }
+        acc = (acc << 5) | int.widen(v)
+        bits += 5
+        if bits >= 8 {
+            bits -= 8
+            list.push(mut out, int.truncate(acc >> bits))
+            acc &= (1u64 << bits) - 1
+        }
+    }
+    if bits >= 5 {
+        return Error(InvalidLength)
+    }
+    if acc != 0 {
+        return Error(NonCanonical)
+    }
+    Ok(take out)
+}
+
 /// Accepts either case, I/L as 1, O as 0, and optionally ignores hyphens.
 pub fn decode_crockford(text: String, skip_hyphens: bool) -> Result[Bytes, Error] {
     let raw = string.as_bytes(text)
@@ -454,30 +540,5 @@ pub fn decode_crockford(text: String, skip_hyphens: bool) -> Result[Bytes, Error
         }
         return decode_blocks(raw, n, CROCKFORD_DECODE)
     }
-    let mut out: Bytes = list.with_capacity((n * 5) / 8)
-    let mut bits = 0u64
-    let mut acc = 0u64
-    for b in raw {
-        if b == b'-' {
-            continue
-        }
-        let v = CROCKFORD_DECODE[b]
-        if v >= 32 {
-            return Error(InvalidDigit)
-        }
-        acc = (acc << 5) | int.widen(v)
-        bits += 5
-        if bits >= 8 {
-            bits -= 8
-            list.push(mut out, int.truncate(acc >> bits))
-            acc &= (1u64 << bits) - 1
-        }
-    }
-    if bits >= 5 {
-        return Error(InvalidLength)
-    }
-    if acc != 0 {
-        return Error(NonCanonical)
-    }
-    Ok(take out)
+    decode_crockford_hyphens(raw, n, CROCKFORD_DECODE)
 }
