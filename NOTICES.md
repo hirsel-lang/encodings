@@ -64,6 +64,13 @@ MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE.
 - Adobe Systems, PostScript Language Reference, third edition, section 3.13.3,
   describes the ASCII85 filters. The laws use independently computed tuples.
 
+## QR Code
+
+The `qr` and `qr_decode` modules follow ISO/IEC 18004. The laws use the worked
+examples of its annexes and matrices produced by running
+[Zint](https://www.zint.org.uk/) 2.16.0 through zxing-cpp 3.1.1. No code comes from
+either program. QR Code is a registered trademark of DENSO WAVE INCORPORATED.
+
 ## Bitcoin Improvement Proposals
 
 The general and witness address examples come from

@@ -1,7 +1,8 @@
 # encodings
 
 `hirsel.ai/encodings@1` converts bytes and Unicode labels to text for wire
-formats and identifiers. It depends only on `std@1` and needs no authority.
+formats and identifiers, and writes and reads QR Code symbols. It depends only
+on `std@1` and needs no authority.
 
 ```sh
 hirsel add github:hirsel-lang/encodings --as enc
@@ -106,6 +107,59 @@ and maximal-subpart lengths on invalid bytes, lone surrogates or truncated
 tails. `text.decode`, `text.decode_as` and `text.detect_bom` wrap the same
 engine for complete buffers.
 
+## QR Code
+
+`qr` writes and `qr_decode` reads the symbols of ISO/IEC 18004, versions 1 to 40
+at levels `L`, `M`, `Q` and `H`.
+
+```hirsel
+@test
+fn invitation() -> Result[(), ()] {
+    let symbol = result.unwrap(enc.qr.encode_text("https://hirsel.ai/", enc.qr.M, enc.qr.Smallest))
+    let side = 4 * symbol.width
+    let mut pixels: Bytes = list.new()
+    for i in 0 .. side * side {
+        let module = symbol.modules[i / side / 4 * symbol.width + i % side / 4]
+        list.push(mut pixels, 255 - 255 * module)
+    }
+    let found = result.unwrap(enc.qr_decode.decode(pixels, side, side, side, enc.qr_decode.Gray8))
+    assert(result.unwrap(enc.qr_decode.text(found)) == "https://hirsel.ai/")
+    Ok(())
+}
+```
+
+`encode(data, level, version)` takes bytes and `encode_text(text, level,
+version)` takes a `String`. The version is `Smallest` or `Exact(n)`. The result
+is a square, row-major matrix, 1 for dark, whose `width` includes the 4-module
+quiet zone. The whole payload is in numeric, alphanumeric or byte mode,
+whichever is the densest that holds it. The mask is the one with the fewest
+penalty points, so equal inputs give equal matrices. A payload that does not fit
+returns `TooLarge`. `byte_capacity(version, level)` gives the limit in byte
+mode, 2953 bytes at most.
+
+`encode_text` puts ECI 26 (UTF-8) before text that is not ASCII. Phone scanners
+read it, and also guess UTF-8 without it. `encode` declares no character set.
+
+`decode(pixels, width, height, stride, format)` reads one symbol from `Gray8`
+or `Rgba8` pixels, with alpha composited over white. `stride` counts bytes
+between rows. It accepts right-angle turns, any other rotation, mirroring,
+inverted colours, uneven light, some noise and moderate perspective. Modules
+need at least two pixels, three when turned by other than right angles, or
+exactly one. The symbol must be flat, and one light module must surround it. Images are limited to `PIXEL_LIMIT`, 16,777,216 pixels.
+`decode_limit` takes another limit. Time is linear in the pixels, and an image
+without a symbol takes longest because every threshold is tried.
+
+`Decoded` holds the bytes, the ECI numbers, the version and the level.
+`text(decoded)` returns UTF-8 and refuses other declared character sets with
+`UnsupportedEci`. The other refusals are `InvalidDimensions`, `ImageTooLarge`,
+`NotFound`, `MissingQuietZone`, `InvalidFormat`, `InvalidVersion`,
+`Uncorrectable`, `Malformed`, `InvalidUtf8` and `Unsupported`, which names Kanji,
+Structured Append, FNC1 or the reserved mode.
+
+Correction restores as many codewords per block as the level allows. Beyond
+that, Reed-Solomon codes can in rare cases produce another valid block, so
+authenticate payloads that matter.
+
 ## Verification
 
 Run `hirsel fmt --check .`, `hirsel check .`, `hirsel test . --all --rerun` and
@@ -118,3 +172,6 @@ BIP 350 test vectors, the 21 rows of Bitcoin Core's
 RFC 4648 section 10 Base32 and Base32hex vectors. The section 10 Base64 and
 Base16 vectors are skipped because those encodings live in `std.base64` and
 `std.hex`.
+
+The QR laws compare all 160 version and level combinations with matrices written
+by Zint, and the annex examples of ISO/IEC 18004.

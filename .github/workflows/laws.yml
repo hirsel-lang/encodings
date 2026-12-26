@@ -23,7 +23,7 @@ jobs:
         tools/text_decode_bench
       tests: |-
         .
-      floors: '{".": 35}'
+      floors: '{".": 48}'
       required: |-
         hirsel.ai/encodings@1/laws/ascii85_partial_blocks_frames_and_zeroes
         hirsel.ai/encodings@1/laws/ascii85_rejects_ambiguous_tails_and_overflow
@@ -48,6 +48,19 @@ jobs:
         hirsel.ai/encodings@1/laws/long_inputs_repeat_their_block_vectors
         hirsel.ai/encodings@1/laws/punycode_invalid_deltas_digits_and_scalars
         hirsel.ai/encodings@1/laws/punycode_long_text
+        hirsel.ai/encodings@1/laws/qr_bit_stream_refusals
+        hirsel.ai/encodings@1/laws/qr_capacities_and_smallest_version
+        hirsel.ai/encodings@1/laws/qr_composites_alpha_over_white
+        hirsel.ai/encodings@1/laws/qr_corrects_every_block_to_capacity
+        hirsel.ai/encodings@1/laws/qr_format_and_version_copies
+        hirsel.ai/encodings@1/laws/qr_image_refusals
+        hirsel.ai/encodings@1/laws/qr_matches_zint_at_every_version_and_level
+        hirsel.ai/encodings@1/laws/qr_reads_mixed_segments_from_zint
+        hirsel.ai/encodings@1/laws/qr_reads_skewed_shaded_and_speckled_images
+        hirsel.ai/encodings@1/laws/qr_refuses_errors_beyond_capacity
+        hirsel.ai/encodings@1/laws/qr_round_trips_through_images
+        hirsel.ai/encodings@1/laws/qr_standard_worked_examples
+        hirsel.ai/encodings@1/laws/qr_text_declares_utf8_only_when_needed
         hirsel.ai/encodings@1/laws/rfc3492_section_7_1
         hirsel.ai/encodings@1/laws/rfc4648_section_10
         hirsel.ai/encodings@1/laws/text_bom_longest_first_and_overlapping_prefixes

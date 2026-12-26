@@ -1,0 +1,1549 @@
+//! Reading QR Code symbols from pixels and from module matrices.
+
+/// One byte per pixel from black at 0, or four with straight alpha.
+pub type PixelFormat: key + send = Gray8 | Rgba8
+
+/// `eci` lists the declared character sets in stream order. It is empty for most
+/// symbols, whose bytes are UTF-8 in practice.
+pub type Decoded: key + send {
+    data: Bytes,
+    eci: List[u64],
+    version: u64,
+    level: qr.Level
+}
+
+pub type UnsupportedMode: key + send =
+    Kanji
+    | StructuredAppend
+    | Fnc1First
+    | Fnc1Second
+    | Reserved(u64)
+
+pub type Error: key + send =
+    InvalidDimensions
+    | ImageTooLarge
+    | NotFound
+    | MissingQuietZone
+    | InvalidFormat
+    | InvalidVersion
+    | Uncorrectable
+    | Unsupported(UnsupportedMode)
+    | Malformed
+    | InvalidUtf8
+    | UnsupportedEci(u64)
+
+pub const PIXEL_LIMIT: u64 = 16777216
+
+/// Reads one symbol from an image of at most `PIXEL_LIMIT` pixels.
+pub fn decode(
+    pixels: Bytes,
+    width: u64,
+    height: u64,
+    stride: u64,
+    format: PixelFormat,
+) -> Result[Decoded, Error] {
+    decode_limit(pixels, width, height, stride, format, PIXEL_LIMIT)
+}
+
+/// `stride` is the byte distance between rows, and the last row may omit its
+/// padding. Working memory is about two bytes per pixel and is reserved only
+/// after the dimensions, buffer length and `limit` have been checked.
+pub fn decode_limit(
+    pixels: Bytes,
+    width: u64,
+    height: u64,
+    stride: u64,
+    format: PixelFormat,
+    limit: u64,
+) -> Result[Decoded, Error] {
+    let depth: u64 = match format {
+        Gray8 => 1,
+        Rgba8 => 4,
+    }
+    let Some(row) = int.checked_mul(width, depth) else {
+        return Error(InvalidDimensions)
+    }
+    let Some(full) = int.checked_mul(stride, height) else {
+        return Error(InvalidDimensions)
+    }
+    if width == 0
+        || height == 0
+        || stride < row
+        || list.len(pixels) > full
+        || list.len(pixels) < full - (stride - row) {
+        return Error(InvalidDimensions)
+    }
+    if width > limit / height {
+        return Error(ImageTooLarge)
+    }
+    let mut luma = to_luma(pixels, width, height, stride, format)
+    let mut plane = Plane(
+        bits: list.filled(width * height, 0),
+        width: width,
+        height: height,
+        ink: 1,
+    )
+    let mut failure = NotFound
+    for blurred in [false, true] {
+        if blurred {
+            blur(mut luma, width, height)
+        }
+        for local in [false, true] {
+            let contrast = if local {
+                threshold_local(mut plane.bits, luma, width, height)
+            } else {
+                threshold_global(mut plane.bits, luma)
+            }
+            if !contrast {
+                return Error(failure)
+            }
+            for ink in [1u8, 0u8] {
+                plane.ink = ink
+                match search(plane) {
+                    Ok(take found) => {
+                        return Ok(take found)
+                    },
+                    Error(e) => {
+                        if conclusive(e) {
+                            return Error(e)
+                        }
+                        failure = later(failure, e)
+                    },
+                }
+            }
+        }
+    }
+    Error(failure)
+}
+
+/// The payload as text. Without an ECI the bytes are taken as UTF-8. ECI 26
+/// (UTF-8) and 27 (ASCII) are accepted, any other returns `UnsupportedEci`.
+pub fn text(decoded: Decoded) -> Result[String, Error] {
+    for eci in decoded.eci {
+        if eci != 26 && eci != 27 {
+            return Error(UnsupportedEci(eci))
+        }
+    }
+    match string.from_utf8(clone(decoded.data)) {
+        Ok(take out) => Ok(take out),
+        Error(_) => Error(InvalidUtf8),
+    }
+}
+
+/// Refusals reached only after every block passed error correction.
+fn conclusive(e: Error) -> bool noalloc {
+    match e {
+        MissingQuietZone | Unsupported(_) | Malformed => true,
+        _ => false,
+    }
+}
+
+fn stage(e: Error) -> u64 noalloc {
+    match e {
+        NotFound => 0,
+        InvalidVersion => 1,
+        InvalidFormat => 2,
+        _ => 3,
+    }
+}
+
+/// The refusal from the attempt that got further.
+fn later(a: Error, b: Error) -> Error noalloc {
+    if stage(b) > stage(a) {
+        b
+    } else {
+        a
+    }
+}
+
+// Pixels
+
+fn to_luma(pixels: Bytes, width: u64, height: u64, stride: u64, format: PixelFormat) -> Bytes {
+    let mut out: Bytes = list.with_capacity(width * height)
+    for y in 0 .. height {
+        match format {
+            Gray8 => {
+                list.append(mut out, list.slice(pixels, y * stride, y * stride + width))
+            },
+            Rgba8 => {
+                for x in 0 .. width {
+                    let at = y * stride + 4 * x
+                    let r: u32 = int.widen(pixels[at])
+                    let g: u32 = int.widen(pixels[at + 1])
+                    let b: u32 = int.widen(pixels[at + 2])
+                    let a: u32 = int.widen(pixels[at + 3])
+                    let opaque_luma = (77 * r + 150 * g + 29 * b) >> 8
+                    list.push(
+                        mut out,
+                        int.truncate((opaque_luma * a + 255 * (255 - a) + 127) / 255),
+                    )
+                }
+            },
+        }
+    }
+    out
+}
+
+/// Three by three box filter. Edge pixels are left as they are.
+fn blur(mut luma: Bytes, width: u64, height: u64) {
+    if width < 3 || height < 3 {
+        return
+    }
+    let mut above: Bytes = list.new()
+    list.append(mut above, list.slice(luma, 0, width))
+    let mut here: Bytes = list.new()
+    for y in 1 .. height - 1 {
+        let row = y * width
+        list.clear(mut here)
+        list.append(mut here, list.slice(luma, row, row + width))
+        for x in 1 .. width - 1 {
+            let mut sum: u32 = 4
+            for i in x - 1 .. x + 2 {
+                sum += int.widen(above[i])
+                sum += int.widen(here[i])
+                sum += int.widen(luma[row + width + i])
+            }
+            luma[row + x] = int.truncate(sum / 9)
+        }
+        list.copy_from_slice(mut above, 0, here)
+    }
+}
+
+/// Otsu's threshold. False when the image is a single tone.
+fn threshold_global(mut bits: Bytes, luma: Bytes) -> bool {
+    let mut counts: Inline[u64, 256] = [0; 256]
+    let mut total: u64 = 0
+    for v in luma {
+        counts[v] += 1
+        total += int.widen(v)
+    }
+    let n = list.len(luma)
+    let mut below: u64 = 0
+    let mut below_sum: u64 = 0
+    let mut best: f64 = 0.0
+    let mut first: u64 = 0
+    let mut last: u64 = 0
+    for v in 0u64 .. 255 {
+        below += counts[v]
+        below_sum += v * counts[v]
+        if below == 0 || below == n {
+            continue
+        }
+        let low: f64 = float.from_int(below)
+        let high: f64 = float.from_int(n - below)
+        let gap = float.from_int(total - below_sum) / high - float.from_int(below_sum) / low
+        let spread = low * high * gap * gap
+        if spread > best {
+            best = spread
+            first = v
+            last = v
+        } else if !(spread < best) {
+            last = v
+        }
+    }
+    if !(best > 0.0) {
+        return false
+    }
+    // Empty tones between two clusters all score alike. Cut halfway.
+    let cut: u8 = int.truncate((first + last) / 2)
+    for i in 0 .. n {
+        bits[i] = if luma[i] <= cut {
+            1
+        } else {
+            0
+        }
+    }
+    true
+}
+
+/// Compares each pixel with the mean of a window a quarter of the image wide.
+fn threshold_local(mut bits: Bytes, luma: Bytes, width: u64, height: u64) -> bool {
+    let reach = order.max(order.min(width, height) / 8, 7)
+    let mut columns = list.filled(width, 0u64)
+    for y in 0 .. order.min(reach, height) {
+        for x in 0 .. width {
+            columns[x] += int.widen(luma[y * width + x])
+        }
+    }
+    let mut rows = order.min(reach, height)
+    for y in 0 .. height {
+        if y + reach < height {
+            rows += 1
+            for x in 0 .. width {
+                columns[x] += int.widen(luma[(y + reach) * width + x])
+            }
+        }
+        if y > reach {
+            rows -= 1
+            for x in 0 .. width {
+                columns[x] -= int.widen(luma[(y - reach - 1) * width + x])
+            }
+        }
+        let mut sum: u64 = 0
+        let mut wide = order.min(reach, width)
+        for x in 0 .. wide {
+            sum += columns[x]
+        }
+        for x in 0 .. width {
+            if x + reach < width {
+                wide += 1
+                sum += columns[x + reach]
+            }
+            if x > reach {
+                wide -= 1
+                sum -= columns[x - reach - 1]
+            }
+            let at = y * width + x
+            // The bias keeps flat areas light.
+            let value: u64 = int.widen(luma[at])
+            bits[at] = if (value + 4) * rows * wide < sum {
+                1
+            } else {
+                0
+            }
+        }
+    }
+    true
+}
+
+// Geometry
+
+/// Thresholded pixels. Those equal to `ink` are dark, and so is nothing outside.
+type Plane {
+    bits: Bytes,
+    width: u64,
+    height: u64,
+    ink: u8
+}
+
+type Point {
+    x: f64,
+    y: f64
+}
+
+fn plus(a: Point, b: Point, scale: f64) -> Point noalloc {
+    Point(x: a.x + b.x * scale, y: a.y + b.y * scale)
+}
+
+fn minus(a: Point, b: Point) -> Point noalloc {
+    plus(a, b, -1.0)
+}
+
+fn dot(a: Point, b: Point) -> f64 noalloc {
+    a.x * b.x + a.y * b.y
+}
+
+fn cross(a: Point, b: Point) -> f64 noalloc {
+    a.x * b.y - a.y * b.x
+}
+
+fn length(a: Point) -> f64 noalloc {
+    float.sqrt(dot(a, a))
+}
+
+fn pixel(p: Plane, at: Point) -> Option[u64] noalloc {
+    if !(at.x >= 0.0 && at.y >= 0.0) {
+        return None
+    }
+    let Ok(x) = (float.to_int(at.x) : Result[u64, FloatError]) else {
+        return None
+    }
+    let Ok(y) = (float.to_int(at.y) : Result[u64, FloatError]) else {
+        return None
+    }
+    if x < p.width && y < p.height {
+        Some(y * p.width + x)
+    } else {
+        None
+    }
+}
+
+fn dark(p: Plane, at: Point) -> bool noalloc {
+    match pixel(p, at) {
+        Some(i) => p.bits[i] == p.ink,
+        None => false,
+    }
+}
+
+/// `loose` finders have an outer ring that runs into darkness.
+type Finder {
+    centre: Point,
+    module: f64,
+    hits: f64,
+    loose: bool
+}
+
+type Shape {
+    module: f64,
+    loose: bool
+}
+
+/// Matches runs against 1:1:3:1:1. Only the inner three count for a loose match.
+fn shape(runs: Inline[u64, 5]) -> Option[Shape] noalloc {
+    if runs[2] <= runs[1] || runs[2] <= runs[3] {
+        return None
+    }
+    let total: f64 = float.from_int(runs[0] + runs[1] + runs[2] + runs[3] + runs[4])
+    if fits(runs, 0, 5, total / 7.0) {
+        return Some(Shape(module: total / 7.0, loose: false))
+    }
+    let inner: f64 = float.from_int(runs[1] + runs[2] + runs[3])
+    let module = inner / 5.0
+    let edge: f64 = float.from_int(order.min(runs[0], runs[4]))
+    if fits(runs, 1, 4, module) && edge >= module * 0.5 {
+        Some(Shape(module: module, loose: true))
+    } else {
+        None
+    }
+}
+
+fn fits(runs: Inline[u64, 5], lo: u64, hi: u64, module: f64) -> bool noalloc {
+    // Whole pixels allow small modules nearly one pixel of error.
+    let slack = if module * 0.5 > 0.9 {
+        module * 0.5
+    } else {
+        0.9
+    }
+    for i in lo .. hi {
+        let run: f64 = float.from_int(runs[i])
+        let (expected, allowed) = if i == 2 {
+            (module * 3.0, slack * 1.5)
+        } else {
+            (module, slack)
+        }
+        if float.abs(run - expected) >= allowed {
+            return false
+        }
+    }
+    true
+}
+
+/// A row, column or diagonal of the plane.
+type Line {
+    origin: u64,
+    step: u64,
+    extent: u64
+}
+
+/// Pixels of one tone from `at`, forwards, or before `at`, backwards.
+fn span(p: Plane, line: Line, at: u64, forward: bool, tone: bool, limit: u64) -> u64 noalloc {
+    let room = if forward {
+        line.extent - at
+    } else {
+        at
+    }
+    let mut n: u64 = 0
+    while n < room && n < limit {
+        let i = if forward {
+            at + n
+        } else {
+            at - 1 - n
+        }
+        if (p.bits[line.origin + i * line.step] == p.ink) != tone {
+            break
+        }
+        n += 1
+    }
+    n
+}
+
+/// Checks the finder ratio through pixel `at` of a line, and finds the centre.
+fn across(p: Plane, line: Line, at: u64, limit: u64) -> Option[(f64, Shape)] noalloc {
+    let end = at + span(p, line, at, true, true, limit)
+    if end == at {
+        return None
+    }
+    let start = at - span(p, line, at, false, true, limit)
+    let before = span(p, line, start, false, false, limit)
+    let after = span(p, line, end, true, false, limit)
+    let runs: Inline[
+        u64,
+        5,
+    ] = [
+        span(p, line, start - before, false, true, limit),
+        before,
+        end - start,
+        after,
+        span(p, line, end + after, true, true, limit),
+    ]
+    let Some(found) = shape(runs) else {
+        return None
+    }
+    Some((middle(runs, start, found.loose), found))
+}
+
+/// Averages the centres of the nested rings to offset pixel rounding.
+fn middle(runs: Inline[u64, 5], start: u64, loose: bool) -> f64 noalloc {
+    let core: f64 = float.from_int(2 * start + runs[2])
+    let ring: f64 = float.from_int(2 * start + runs[2] + runs[3] - runs[1])
+    if loose {
+        return (core + ring) / 4.0
+    }
+    let whole: f64 = float.from_int(2 * start + runs[2] + runs[3] + runs[4] - runs[1] - runs[0])
+    (core + ring + whole) / 6.0
+}
+
+const MAX_FINDERS: u64 = 64
+
+fn finders(p: Plane) -> List[Finder] {
+    let mut found: List[Finder] = list.new()
+    for y in 0 .. p.height {
+        let row = Line(origin: y * p.width, step: 1, extent: p.width)
+        let line_end = row.origin + p.width
+        let mut runs: Inline[u64, 5] = [0; 5]
+        let mut seen: u64 = 0
+        let mut at = row.origin
+        let mut tone = p.bits[at]
+        while at < line_end {
+            let next = option.unwrap_or(list.find_byte(p.bits, at, line_end, 1 - tone), line_end)
+            runs = [runs[1], runs[2], runs[3], runs[4], next - at]
+            seen += 1
+            if tone == p.ink && seen >= 5 {
+                if let Some(hint) = shape(runs) {
+                    let core = next - row.origin - runs[4] - runs[3] - runs[2] / 2 - 1
+                    if let Some(finder) = confirm(p, core, y, hint.module) {
+                        merge(mut found, finder)
+                    }
+                }
+            }
+            at = next
+            tone = 1 - tone
+        }
+    }
+    list.sort_stable(
+        mut found,
+        fn(a: Finder, b: Finder) -> Order {
+            if a.hits > b.hits {
+                Less
+            } else if a.hits < b.hits {
+                Greater
+            } else {
+                Equal
+            }
+        },
+    )
+    found
+}
+
+fn confirm(p: Plane, x: u64, y: u64, module: f64) -> Option[Finder] noalloc {
+    let limit = option.unwrap_or(
+        result.ok((float.to_int(module * 8.0) : Result[u64, FloatError])),
+        0,
+    )
+        + 4
+    let column = Line(origin: x, step: p.width, extent: p.height)
+    let Some((cy, tall)) = across(p, column, y, limit) else {
+        return None
+    }
+    let Ok(near) = (float.to_int(cy) : Result[u64, FloatError]) else {
+        return None
+    }
+    let row = Line(origin: near * p.width, step: 1, extent: p.width)
+    let Some((cx, wide)) = across(p, row, x, limit) else {
+        return None
+    }
+    if tall.module > wide.module * 2.5 || wide.module > tall.module * 2.5 {
+        return None
+    }
+    let Ok(x) = (float.to_int(cx) : Result[u64, FloatError]) else {
+        return None
+    }
+    // Chance crosses in dense symbols rarely repeat the ratio on a diagonal.
+    let up = order.min(x, near)
+    let falling = Line(
+        origin: (near - up) * p.width + x - up,
+        step: p.width + 1,
+        extent: up + order.min(p.width - x, p.height - near),
+    )
+    let over = order.min(p.width - 1 - x, near)
+    let rising = Line(
+        origin: (near - over) * p.width + x + over,
+        step: p.width - 1,
+        extent: over + order.min(x + 1, p.height - near),
+    )
+    if option.is_none(across(p, falling, up, limit))
+        && option.is_none(across(p, rising, over, limit)) {
+        return None
+    }
+    Some(Finder(
+        centre: Point(x: cx, y: cy),
+        module: (tall.module + wide.module) / 2.0,
+        hits: 1.0,
+        loose: tall.loose || wide.loose,
+    ))
+}
+
+fn merge(mut found: List[Finder], new: Finder) {
+    for i in 0 .. list.len(found) {
+        let old = found[i]
+        let gap = minus(old.centre, new.centre)
+        if float.abs(gap.x) <= old.module && float.abs(gap.y) <= old.module {
+            // A strict match replaces what loose ones measured.
+            if old.loose && !new.loose {
+                found[i] = new
+            } else if old.loose == new.loose {
+                let hits = old.hits + 1.0
+                found[
+                    i
+                ] = Finder(
+                    centre: plus(old.centre, gap, -1.0 / hits),
+                    module: old.module + (new.module - old.module) / hits,
+                    hits: hits,
+                    loose: old.loose,
+                )
+            }
+            return
+        }
+    }
+    if list.len(found) == MAX_FINDERS {
+        // Drop the oldest of the weakest, loose ones first: a real finder gathers
+        // rows quickly.
+        let mut weakest: u64 = 0
+        for i in 1 .. list.len(found) {
+            let (next, old) = (found[i], found[weakest])
+            if next.loose && !old.loose || next.loose == old.loose && next.hits < old.hits {
+                weakest = i
+            }
+        }
+        let _ = list.remove(mut found, weakest)
+    }
+    list.push(mut found, new)
+}
+
+/// Three finders as corners of a symbol, clockwise from `b` over `a` to `c`.
+type Corners {
+    a: Anchor,
+    b: Anchor,
+    c: Anchor,
+    flaw: f64
+}
+
+/// Orients three finders. `flaw` is zero for a square corner of equal, perfect
+/// finders.
+fn corners(plane: Plane, p: Finder, q: Finder, r: Finder) -> Option[Corners] noalloc {
+    let pq = length(minus(p.centre, q.centre))
+    let qr_side = length(minus(q.centre, r.centre))
+    let pr = length(minus(p.centre, r.centre))
+    let (a, b, c) = if qr_side >= pq && qr_side >= pr {
+        (p, q, r)
+    } else if pr >= pq {
+        (q, p, r)
+    } else {
+        (r, p, q)
+    }
+    let across_side = minus(b.centre, a.centre)
+    let down_side = minus(c.centre, a.centre)
+    let (b, c, across_side, down_side) = if cross(across_side, down_side) >= 0.0 {
+        (b, c, across_side, down_side)
+    } else {
+        (c, b, down_side, across_side)
+    }
+    let wide = length(across_side)
+    let tall = length(down_side)
+    let least = fmin(a.module, fmin(b.module, c.module))
+    let most = fmax(a.module, fmax(b.module, c.module))
+    // The centres of a version 1 symbol are 14 modules apart.
+    if fmin(wide, tall) < least * 7.0 || most > least * 2.5 {
+        return None
+    }
+    let slant = float.abs(dot(across_side, down_side)) / (wide * tall)
+    let uneven = 1.0 - fmin(wide, tall) / fmax(wide, tall)
+    if slant > 0.6 || uneven > 0.5 {
+        return None
+    }
+    let zero = Point(x: 0.0, y: 0.0)
+    let u = plus(zero, across_side, 1.0 / wide)
+    let v = plus(zero, down_side, 1.0 / tall)
+    let a = anchor(plane, a, u, v)
+    let b = anchor(plane, b, u, v)
+    let c = anchor(plane, c, u, v)
+    let wrong: f64 = float.from_int(
+        finder_errors(plane, a) + finder_errors(plane, b) + finder_errors(plane, c),
+    )
+    Some(Corners(a: a, b: b, c: c, flaw: slant + uneven + (1.0 - least / most) + wrong / 30.0))
+}
+
+/// Mismatched modules of a finder and the light ring around it, out of 81. Data
+/// that repeats the finder ratio seldom repeats the whole pattern.
+fn finder_errors(p: Plane, a: Anchor) -> u64 noalloc {
+    let mut errors: u64 = 0
+    let mut dy: f64 = -4.0
+    while dy <= 4.0 {
+        let mut dx: f64 = -4.0
+        while dx <= 4.0 {
+            let ring = fmax(float.abs(dx), float.abs(dy))
+            if dark(p, plus(plus(a.at, a.u, dx), a.v, dy))
+                != (ring < 1.5 || (ring > 2.5 && ring < 3.5)) {
+                errors += 1
+            }
+            dx += 1.0
+        }
+        dy += 1.0
+    }
+    errors
+}
+
+fn fmin(a: f64, b: f64) -> f64 noalloc {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+fn fmax(a: f64, b: f64) -> f64 noalloc {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+/// Projective map from module coordinates to pixels.
+type Grid {
+    m: Inline[f64, 8]
+}
+
+fn project(g: Grid, x: f64, y: f64) -> Point noalloc {
+    let w = g.m[6] * x + g.m[7] * y + 1.0
+    Point(x: (g.m[0] * x + g.m[1] * y + g.m[2]) / w, y: (g.m[3] * x + g.m[4] * y + g.m[5]) / w)
+}
+
+/// Solves for the map that takes each `from` to its `to`.
+fn grid(from: Inline[Point, 4], to: Inline[Point, 4]) -> Option[Grid] noalloc {
+    let mut rows: Inline[f64, 72] = [0.0; 72]
+    for i in 0u64 .. 4 {
+        let (s, t) = (from[i], to[i])
+        for (at, offset, target) in [(18 * i, 0u64, t.x), (18 * i + 9, 3u64, t.y)] {
+            rows[at + offset] = s.x
+            rows[at + offset + 1] = s.y
+            rows[at + offset + 2] = 1.0
+            rows[at + 6] = -s.x * target
+            rows[at + 7] = -s.y * target
+            rows[at + 8] = target
+        }
+    }
+    for k in 0u64 .. 8 {
+        let mut pivot = k
+        for i in k + 1 .. 8 {
+            if float.abs(rows[9 * i + k]) > float.abs(rows[9 * pivot + k]) {
+                pivot = i
+            }
+        }
+        if !(float.abs(rows[9 * pivot + k]) > 0.000000001) {
+            return None
+        }
+        for j in 0u64 .. 9 {
+            inline.swap(mut rows, 9 * k + j, 9 * pivot + j)
+        }
+        for i in 0u64 .. 8 {
+            if i != k {
+                let factor = rows[9 * i + k] / rows[9 * k + k]
+                for j in k .. 9 {
+                    rows[9 * i + j] = rows[9 * i + j] - factor * rows[9 * k + j]
+                }
+            }
+        }
+    }
+    let mut m: Inline[f64, 8] = [0.0; 8]
+    for k in 0u64 .. 8 {
+        m[k] = rows[9 * k + 8] / rows[9 * k + k]
+    }
+    Some(Grid(m: m))
+}
+
+/// Distances from a finder's centre to the edges of its light and outer dark
+/// rings, or zeros where the ray meets no such edge.
+fn edges(p: Plane, centre: Point, along: Point, guess: f64) -> (f64, f64) noalloc {
+    let step = fmax(guess / 64.0, 0.0625)
+    let mut at: f64 = 0.0
+    let mut changes: u64 = 0
+    let mut inner: f64 = 0.0
+    while at < guess * 7.0 {
+        at += step
+        if dark(p, plus(centre, along, at)) == (changes % 2 == 1) {
+            changes += 1
+            if changes == 2 {
+                inner = at
+            } else if changes == 3 {
+                return (inner, at)
+            }
+        }
+    }
+    (inner, 0.0)
+}
+
+/// Module size at a finder along a unit vector. Using both ring edges cancels
+/// ink spread.
+fn measure(p: Plane, finder: Finder, along: Point) -> f64 noalloc {
+    let (inner, outer) = edges(p, finder.centre, along, finder.module)
+    let (inner2, outer2) = edges(p, finder.centre, plus(along, along, -2.0), finder.module)
+    let light = inner + inner2
+    let whole = outer + outer2
+    if inner <= 0.0 || inner2 <= 0.0 {
+        finder.module
+    } else if outer > 0.0 && outer2 > 0.0 && whole < light * 1.8 {
+        (light + whole) / 12.0
+    } else {
+        light / 5.0
+    }
+}
+
+/// Position and module vectors of a finder.
+type Anchor {
+    at: Point,
+    u: Point,
+    v: Point
+}
+
+fn anchor(p: Plane, finder: Finder, across_unit: Point, down_unit: Point) -> Anchor noalloc {
+    let zero = Point(x: 0.0, y: 0.0)
+    Anchor(
+        at: finder.centre,
+        u: plus(zero, across_unit, measure(p, finder, across_unit)),
+        v: plus(zero, down_unit, measure(p, finder, down_unit)),
+    )
+}
+
+/// Tone changes along the timing pattern between two of its dark ends.
+fn changes(p: Plane, from: Point, to: Point, module: f64) -> u64 noalloc {
+    let line = minus(to, from)
+    let far = length(line)
+    let steps = fmin(float.ceil(far / module * 8.0), 4096.0)
+    if !(steps >= 1.0) {
+        return 0
+    }
+    let side = Point(x: -line.y / far * module, y: line.x / far * module)
+    let mut count: u64 = 0
+    let mut last = true
+    let mut i: f64 = 0.0
+    while i <= steps {
+        let at = plus(from, line, i / steps)
+        let mut votes: u64 = 0
+        for offset in THIRDS {
+            if dark(p, plus(at, side, offset)) {
+                votes += 1
+            }
+        }
+        if (votes >= 2) != last {
+            last = !last
+            count += 1
+        }
+        i += 1.0
+    }
+    count
+}
+
+/// Nearest version for a symbol of about `size` modules a side.
+fn nearest(size: f64) -> u64 noalloc {
+    let version = float.round((size - 17.0) / 4.0)
+    if !(version > 1.0) {
+        return 1
+    }
+    match (float.to_int(fmin(version, 40.0)) : Result[u64, FloatError]) {
+        Ok(v) => v,
+        Error(_) => 1,
+    }
+}
+
+/// Fits the symbol edge past a finder: `out` leads to it and `side` runs along
+/// it. Returns a point on the edge and its direction.
+fn border(p: Plane, at: Point, out: Point, side: Point) -> Option[(Point, Point)] noalloc {
+    let mut n: f64 = 0.0
+    let mut sum_k: f64 = 0.0
+    let mut sum_d: f64 = 0.0
+    let mut sum_kk: f64 = 0.0
+    let mut sum_kd: f64 = 0.0
+    let mut k: f64 = -2.75
+    while k <= 2.75 {
+        let start = plus(plus(at, side, k), out, 3.0)
+        let mut d: f64 = 0.0
+        while d < 2.0 && dark(p, plus(start, out, d)) {
+            d += 0.03125
+        }
+        if d > 0.0 && d < 2.0 {
+            n += 1.0
+            sum_k += k
+            sum_d += d
+            sum_kk += k * k
+            sum_kd += k * d
+        }
+        k += 0.25
+    }
+    let spread = n * sum_kk - sum_k * sum_k
+    if n < 8.0 || !(spread > 0.0) {
+        return None
+    }
+    let slope = (n * sum_kd - sum_k * sum_d) / spread
+    let base = (sum_d - slope * sum_k) / n
+    Some((plus(at, out, 3.0 + base), plus(side, out, slope)))
+}
+
+/// The corner opposite `a`, where the outer edges at `b` and `c` meet.
+fn far_corner(p: Plane, b: Anchor, c: Anchor) -> Option[Point] noalloc {
+    let Some((at, along)) = border(p, b.at, b.u, b.v) else {
+        return None
+    }
+    let Some((at2, along2)) = border(p, c.at, c.v, c.u) else {
+        return None
+    }
+    let turn = cross(along, along2)
+    if !(float.abs(turn) > 0.000001) {
+        return None
+    }
+    Some(plus(at, along, cross(minus(at2, at), along2) / turn))
+}
+
+const RINGS: Inline[f64, 5] = [0.0, -1.0, 1.0, -2.0, 2.0]
+
+/// Mismatched modules of an alignment pattern centred at module (x, y).
+fn alignment_errors(p: Plane, g: Grid, x: f64, y: f64) -> u64 noalloc {
+    let mut errors: u64 = 0
+    for dy in RINGS {
+        for dx in RINGS {
+            let light = fmax(float.abs(dx), float.abs(dy))
+            let expected = light < 0.5 || light > 1.5
+            if dark(p, project(g, x + dx, y + dy)) != expected {
+                errors += 1
+                if errors > 4 {
+                    return errors
+                }
+            }
+        }
+    }
+    errors
+}
+
+/// Finds the alignment pattern expected at module (at, at), in module coordinates.
+fn align(p: Plane, g: Grid, at: f64, reach: i64) -> Option[Point] noalloc {
+    let mut best: (u64, i64) = (5, 0)
+    let mut found: (i64, i64) = (0, 0)
+    for j in -reach .. reach + 1 {
+        for i in -reach .. reach + 1 {
+            let errors = alignment_errors(p, g, at + offset(i), at + offset(j))
+            let rank = (errors, i * i + j * j)
+            if rank < best {
+                best = rank
+                found = (i, j)
+            }
+        }
+    }
+    if best.0 > 4 {
+        return None
+    }
+    // Centre on the plateau of equally good positions.
+    let mut n: f64 = 0.0
+    let mut x: f64 = 0.0
+    let mut y: f64 = 0.0
+    for j in found.1 - 4 .. found.1 + 5 {
+        for i in found.0 - 4 .. found.0 + 5 {
+            if alignment_errors(p, g, at + offset(i), at + offset(j)) <= best.0 {
+                n += 1.0
+                x += offset(i)
+                y += offset(j)
+            }
+        }
+    }
+    Some(Point(x: at + x / n, y: at + y / n))
+}
+
+fn offset(i: i64) -> f64 noalloc {
+    float.from_int(i) * 0.2
+}
+
+type Candidate {
+    grid: Grid,
+    version: u64,
+    score: f64
+}
+
+/// Share of the function patterns that match, taken as the lower of the finders
+/// and of everything between them. Symmetric about the diagonal.
+fn agreement(p: Plane, g: Grid, cells: Bytes, size: u64) -> f64 noalloc {
+    let mut good: Inline[f64, 2] = [0.0; 2]
+    let mut all: Inline[f64, 2] = [0.0; 2]
+    for y in 0 .. size {
+        for x in 0 .. size {
+            let cell = cells[y * size + x]
+            if cell <= qr.DARK {
+                let corner = (x < 8 || x >= size - 8) && (y < 8 || y >= size - 8)
+                let kind: u64 = if corner {
+                    0
+                } else {
+                    1
+                }
+                all[kind] = all[kind] + 1.0
+                if dark(p, project(g, centre(x), centre(y))) == (cell == qr.DARK) {
+                    good[kind] = good[kind] + 1.0
+                }
+            }
+        }
+    }
+    fmin(good[0] / all[0], good[1] / all[1])
+}
+
+fn centre(x: u64) -> f64 noalloc {
+    float.from_int(x) + 0.5
+}
+
+const THIRDS: Inline[f64, 3] = [-0.25, 0.0, 0.25]
+
+/// Dark and in-image votes among nine points of the module at (x, y).
+fn votes(p: Plane, g: Grid, x: f64, y: f64) -> (u64, u64) noalloc {
+    let mut dark_votes: u64 = 0
+    let mut inside: u64 = 0
+    for dy in THIRDS {
+        for dx in THIRDS {
+            if let Some(i) = pixel(p, project(g, x + dx, y + dy)) {
+                inside += 1
+                if p.bits[i] == p.ink {
+                    dark_votes += 1
+                }
+            }
+        }
+    }
+    (dark_votes, inside)
+}
+
+/// Whether the ring of modules around the symbol is light on every side. One
+/// stray module in ten is allowed. Outside the image is not light.
+fn quiet(p: Plane, g: Grid, size: u64) -> bool noalloc {
+    let far: f64 = float.from_int(size) + 0.5
+    let mut stray: Inline[u64, 4] = [0; 4]
+    for i in 0 .. size {
+        let k = centre(i)
+        let ring: Inline[(f64, f64), 4] = [(k, -0.5), (k, far), (-0.5, k), (far, k)]
+        for s in 0u64 .. 4 {
+            let (dark_votes, inside) = votes(p, g, ring[s].0, ring[s].1)
+            if inside < 5 || dark_votes > 4 {
+                stray[s] += 1
+            }
+        }
+    }
+    for s in 0u64 .. 4 {
+        if stray[s] * 10 > size {
+            return false
+        }
+    }
+    true
+}
+
+const MAX_TRIPLES: u64 = 8
+
+fn search(p: Plane) -> Result[Decoded, Error] {
+    let found = finders(p)
+    let mut failure = NotFound
+    // Loose finders matter only when the strict ones give no symbol.
+    for loose in [false, true] {
+        let mut pool: List[Finder] = list.new()
+        for finder in found {
+            if (loose || !finder.loose) && list.len(pool) < 16 {
+                list.push(mut pool, finder)
+            }
+        }
+        let mut triples: List[Corners] = list.new()
+        let n = list.len(pool)
+        for i in 0 .. n {
+            for j in i + 1 .. n {
+                for k in j + 1 .. n {
+                    let any_loose = pool[i].loose || pool[j].loose || pool[k].loose
+                    if loose && !any_loose {
+                        continue
+                    }
+                    if let Some(triple) = corners(p, pool[i], pool[j], pool[k]) {
+                        list.push(mut triples, triple)
+                    }
+                }
+            }
+        }
+        list.sort_stable(
+            mut triples,
+            fn(a: Corners, b: Corners) -> Order {
+                float.total_order(a.flaw, b.flaw)
+            },
+        )
+        for i in 0 .. order.min(list.len(triples), MAX_TRIPLES) {
+            match locate(p, triples[i]) {
+                Ok(take out) => {
+                    return Ok(take out)
+                },
+                Error(e) => {
+                    if conclusive(e) {
+                        return Error(e)
+                    }
+                    failure = later(failure, e)
+                },
+            }
+        }
+    }
+    Error(failure)
+}
+
+/// Reads the symbol whose finders are given.
+fn locate(p: Plane, found: Corners) -> Result[Decoded, Error] {
+    let (a, b, c) = (found.a, found.b, found.c)
+    let line = minus(b.at, a.at)
+    let line2 = minus(c.at, a.at)
+    let wide = (length(a.u) + length(b.u)) / 2.0
+    let tall = (length(a.v) + length(c.v)) / 2.0
+    let top = changes(
+        p,
+        plus(plus(a.at, a.u, 3.0), a.v, 3.0),
+        plus(plus(b.at, b.u, -3.0), b.v, 3.0),
+        wide,
+    )
+    let left = changes(
+        p,
+        plus(plus(a.at, a.v, 3.0), a.u, 3.0),
+        plus(plus(c.at, c.v, -3.0), c.u, 3.0),
+        tall,
+    )
+    let spans = (length(line) / wide + length(line2) / tall) / 2.0
+    let guess = nearest(spans + 7.0)
+    let mut versions: List[u64] = list.new()
+    for version in [
+        nearest(float.from_int(top + 13)),
+        nearest(float.from_int(left + 13)),
+        guess,
+        guess + 1,
+        int.saturating_sub(guess, 1),
+        guess + 2,
+        int.saturating_sub(guess, 2),
+    ] {
+        if version >= 1 && version <= 40 && !list.contains(versions, version) {
+            list.push(mut versions, version)
+        }
+    }
+    let parallel = plus(b.at, line2, 1.0)
+    let corner = far_corner(p, b, c)
+    let mut candidates: List[Candidate] = list.new()
+    for version in versions {
+        let size: f64 = float.from_int(qr.side(version))
+        let cells = qr.template(version)
+        for (last, target) in [(size - 3.5, Some(parallel)), (size, corner)] {
+            let Some(to) = target else {
+                continue
+            }
+            let from: Inline[
+                Point,
+                4,
+            ] = [
+                Point(x: 3.5, y: 3.5),
+                Point(x: size - 3.5, y: 3.5),
+                Point(x: 3.5, y: size - 3.5),
+                Point(x: last, y: last),
+            ]
+            let Some(rough) = grid(from, [a.at, b.at, c.at, to]) else {
+                continue
+            }
+            let mut fitted = rough
+            if version > 1 {
+                let reach = 15 + (int.narrow(version) : i64) / 2
+                if let Some(seen) = align(p, rough, size - 6.5, reach) {
+                    let mut anchors = from
+                    anchors[3] = Point(x: size - 6.5, y: size - 6.5)
+                    let there = project(rough, seen.x, seen.y)
+                    if let Some(better) = grid(anchors, [a.at, b.at, c.at, there]) {
+                        fitted = better
+                    }
+                }
+            }
+            let score = agreement(p, fitted, cells, qr.side(version))
+            if score >= 0.7 {
+                list.push(mut candidates, Candidate(grid: fitted, version: version, score: score))
+            }
+        }
+    }
+    list.sort_stable(
+        mut candidates,
+        fn(a: Candidate, b: Candidate) -> Order {
+            float.total_order(b.score, a.score)
+        },
+    )
+    let mut failure = NotFound
+    for i in 0 .. order.min(list.len(candidates), 4) {
+        let best = candidates[i]
+        let size = qr.side(best.version)
+        let mut modules: Bytes = list.with_capacity(size * size)
+        for y in 0 .. size {
+            for x in 0 .. size {
+                let (dark_votes, _) = votes(p, best.grid, centre(x), centre(y))
+                list.push(
+                    mut modules,
+                    if dark_votes > 4 {
+                        qr.DARK
+                    } else {
+                        qr.LIGHT
+                    },
+                )
+            }
+        }
+        // A mirrored symbol reads as its transpose.
+        for mirrored in [false, true] {
+            if mirrored {
+                transpose(mut modules, size)
+            }
+            match read_modules(modules, best.version) {
+                Ok(take out) => {
+                    if !quiet(p, best.grid, size) {
+                        return Error(MissingQuietZone)
+                    }
+                    return Ok(take out)
+                },
+                Error(e) => {
+                    if conclusive(e) {
+                        return Error(e)
+                    }
+                    failure = later(failure, e)
+                },
+            }
+        }
+    }
+    Error(failure)
+}
+
+fn transpose(mut modules: Bytes, size: u64) {
+    for y in 0 .. size {
+        for x in 0 .. y {
+            list.swap(mut modules, y * size + x, x * size + y)
+        }
+    }
+}
+
+// Codewords
+
+/// Reads modules without a quiet zone, 1 for dark.
+fn read_modules(modules: Bytes, version: u64) -> Result[Decoded, Error] {
+    let size = qr.side(version)
+    if version >= 7 {
+        let mut above: u64 = 0
+        let mut beside: u64 = 0
+        for i in 0u64 .. 18 {
+            let (x, y) = qr.version_cells(size, i)
+            above |= int.widen(modules[x]) << i
+            beside |= int.widen(modules[y]) << i
+        }
+        // The code has distance 8, so three errors still leave one candidate.
+        let word = qr.version_word(version)
+        if int.count_ones(above ^ word) > 3 && int.count_ones(beside ^ word) > 3 {
+            return Error(InvalidVersion)
+        }
+    }
+    let mut first: u64 = 0
+    let mut second: u64 = 0
+    for i in 0u64 .. 15 {
+        let (x, y) = qr.format_cells(size, i)
+        first |= int.widen(modules[x]) << i
+        second |= int.widen(modules[y]) << i
+    }
+    let mut failure = InvalidFormat
+    let mut tried: Option[(qr.Level, u8)] = None
+    let (one, two) = (read_format(first), read_format(second))
+    let ordered: Inline[(u32, qr.Level, u8), 2] = if one.0 <= two.0 {
+        [one, two]
+    } else {
+        [two, one]
+    }
+    for i in 0u64 .. 2 {
+        let (errors, level, mask) = ordered[i]
+        // The code has distance 7.
+        if errors > 3 || tried == Some((level, mask)) {
+            continue
+        }
+        tried = Some((level, mask))
+        match read_codewords(modules, version, level, mask) {
+            Ok(take data) => {
+                return read_stream(data, version, level)
+            },
+            Error(e) => {
+                failure = e
+            },
+        }
+    }
+    Error(failure)
+}
+
+/// The nearest format word, with its distance.
+fn read_format(word: u64) -> (u32, qr.Level, u8) noalloc {
+    let mut best: (u32, qr.Level, u8) = (16, qr.L, 0)
+    for level in [qr.L, qr.M, qr.Q, qr.H] {
+        for mask in 0u8 .. 8 {
+            let errors = int.count_ones(qr.format_word(level, mask) ^ word)
+            if errors < best.0 {
+                best = (errors, level, mask)
+            }
+        }
+    }
+    best
+}
+
+/// Corrected data codewords.
+fn read_codewords(modules: Bytes, version: u64, level: qr.Level, mask: u8) -> Result[Bytes, Error] {
+    let size = qr.side(version)
+    let path = qr.data_path(qr.template(version), size)
+    let mut plain = clone(modules)
+    qr.apply_mask(mut plain, path, size, mask)
+    let total = qr.total_codewords(version)
+    let blocks = qr.block_count(version, level)
+    let count = qr.data_codewords(version, level)
+    let checks = qr.check_codewords(version, level)
+    let mut stream: Bytes = list.with_capacity(total)
+    for i in 0 .. total {
+        let mut word: u8 = 0
+        for k in 8 * i .. 8 * i + 8 {
+            word = (word << 1) | plain[path[k]]
+        }
+        list.push(mut stream, word)
+    }
+    let mut data: Bytes = list.with_capacity(count)
+    let mut block: Bytes = list.with_capacity(256)
+    let short = blocks - count % blocks
+    for b in 0 .. blocks {
+        list.clear(mut block)
+        let length_here = qr.block_start(count, blocks, b + 1) - qr.block_start(count, blocks, b)
+        for i in 0 .. length_here {
+            // The extra row holds only the longer blocks.
+            let at = if i < count / blocks {
+                i * blocks + b
+            } else {
+                i * blocks + b - short
+            }
+            list.push(mut block, stream[at])
+        }
+        for i in 0 .. checks {
+            list.push(mut block, stream[count + i * blocks + b])
+        }
+        if !correct(mut block, checks, correctable(version, level)) {
+            return Error(Uncorrectable)
+        }
+        list.append(mut data, list.slice(block, 0, length_here))
+    }
+    Ok(take data)
+}
+
+/// Codeword errors to correct in a block. The smallest symbols reserve some check
+/// codewords for detecting misreads (ISO/IEC 18004 table 9).
+pkg fn correctable(version: u64, level: qr.Level) -> u64 noalloc {
+    let reserved: u64 = match (version, level) {
+        (1, qr.L) => 3,
+        (1, qr.M) | (2, qr.L) => 2,
+        (1, _) | (3, qr.L) => 1,
+        _ => 0,
+    }
+    (qr.check_codewords(version, level) - reserved) / 2
+}
+
+fn syndromes(block: Bytes, checks: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(checks)
+    for i in 0 .. checks {
+        let mut sum: u8 = 0
+        for word in block {
+            sum = qr.multiply(sum, qr.power(i)) ^ word
+        }
+        list.push(mut out, sum)
+    }
+    out
+}
+
+fn divide(a: u8, b: u8) -> u8 noalloc {
+    if a == 0 {
+        return 0
+    }
+    qr.power(qr.logarithm(a) + 255 - qr.logarithm(b))
+}
+
+/// Value of a polynomial, lowest degree first.
+fn evaluate(terms: Bytes, x: u8) -> u8 noalloc {
+    let mut value: u8 = 0
+    let mut i = list.len(terms)
+    while i > 0 {
+        i -= 1
+        value = qr.multiply(value, x) ^ terms[i]
+    }
+    value
+}
+
+/// Corrects up to `limit` codewords in place. False leaves the block unspecified.
+pkg fn correct(mut block: Bytes, checks: u64, limit: u64) -> bool {
+    let wrong = syndromes(block, checks)
+    if list.all(
+        wrong,
+        fn(s: u8) -> bool {
+            s == 0
+        },
+    ) {
+        return true
+    }
+    // Berlekamp-Massey: the shortest recurrence that generates the syndromes.
+    let mut locator = list.filled(checks + 1, 0u8)
+    locator[0] = 1
+    let mut previous = clone(locator)
+    let mut degree: u64 = 0
+    let mut gap: u64 = 1
+    let mut scale: u8 = 1
+    for n in 0 .. checks {
+        let mut delta = wrong[n]
+        for i in 1 .. degree + 1 {
+            delta ^= qr.multiply(locator[i], wrong[n - i])
+        }
+        if delta == 0 {
+            gap += 1
+            continue
+        }
+        let factor = divide(delta, scale)
+        let saved = clone(locator)
+        for i in gap .. checks + 1 {
+            locator[i] ^= qr.multiply(factor, previous[i - gap])
+        }
+        if 2 * degree <= n {
+            degree = n + 1 - degree
+            previous = take saved
+            scale = delta
+            gap = 1
+        } else {
+            gap += 1
+        }
+    }
+    if degree > limit {
+        return false
+    }
+    let mut evaluator: Bytes = list.with_capacity(checks)
+    for i in 0 .. checks {
+        let mut sum: u8 = 0
+        for k in 0 .. order.min(i, degree) + 1 {
+            sum ^= qr.multiply(locator[k], wrong[i - k])
+        }
+        list.push(mut evaluator, sum)
+    }
+    let mut slope = list.filled(checks + 1, 0u8)
+    for i in 0 .. checks {
+        if i % 2 == 0 {
+            slope[i] = locator[i + 1]
+        }
+    }
+    let length_all = list.len(block)
+    let mut roots: u64 = 0
+    for at in 0 .. length_all {
+        let exponent = length_all - 1 - at
+        let inverse = qr.power((255 - exponent) % 255)
+        if evaluate(locator, inverse) == 0 {
+            let steepness = evaluate(slope, inverse)
+            if steepness == 0 {
+                return false
+            }
+            roots += 1
+            let size = divide(evaluate(evaluator, inverse), steepness)
+            block[at] ^= qr.multiply(size, qr.power(exponent))
+        }
+    }
+    roots == degree
+        && list.all(
+            syndromes(block, checks),
+            fn(s: u8) -> bool {
+                s == 0
+            },
+        )
+}
+
+// Bit stream
+
+/// The next `n` bits, or `Malformed` past the end.
+fn pull(mut bits: std.bits.Reader, n: u64) -> Result[u64, Error] noalloc {
+    match std.bits.take_bits(mut bits, n) {
+        Ok(v) => Ok(v),
+        Error(_) => Error(Malformed),
+    }
+}
+
+fn read_stream(data: Bytes, version: u64, level: qr.Level) -> Result[Decoded, Error] {
+    let mut out: Bytes = list.new()
+    let mut eci: List[u64] = list.new()
+    let mut bits = std.bits.new(data, MsbFirst)
+    // Fewer than four bits left is an implicit terminator.
+    while let Ok(mode) = std.bits.take_bits(mut bits, 4) {
+        match mode {
+            0b0000 => {
+                break
+            },
+            0b0001 => {
+                let mut left = pull(mut bits, qr.numeric_width(version))?
+                while left > 0 {
+                    let digits = order.min(left, 3)
+                    let mut unit: u64 = match digits {
+                        3 => 100,
+                        2 => 10,
+                        _ => 1,
+                    }
+                    let mut value = pull(mut bits, 3 * digits + 1)?
+                    if value >= 10 * unit {
+                        return Error(Malformed)
+                    }
+                    while unit > 0 {
+                        list.push(mut out, b'0' + int.truncate(value / unit))
+                        value %= unit
+                        unit /= 10
+                    }
+                    left -= digits
+                }
+            },
+            0b0010 => {
+                let mut left = pull(mut bits, qr.alphanumeric_width(version))?
+                let symbols = bytebuf.as_bytes(qr.ALPHANUMERIC)
+                while left > 1 {
+                    let value = pull(mut bits, 11)?
+                    if value >= 45 * 45 {
+                        return Error(Malformed)
+                    }
+                    list.push(mut out, symbols[value / 45])
+                    list.push(mut out, symbols[value % 45])
+                    left -= 2
+                }
+                if left == 1 {
+                    let value = pull(mut bits, 6)?
+                    if value >= 45 {
+                        return Error(Malformed)
+                    }
+                    list.push(mut out, symbols[value])
+                }
+            },
+            0b0100 => {
+                for _ in 0 .. pull(mut bits, qr.octet_width(version))? {
+                    list.push(mut out, int.truncate(pull(mut bits, 8)?))
+                }
+            },
+            0b0111 => {
+                // Leading ones give the number of further bytes.
+                let head = pull(mut bits, 8)?
+                let value = if head < 0x80 {
+                    head
+                } else if head < 0xc0 {
+                    ((head & 0x3f) << 8) | pull(mut bits, 8)?
+                } else if head < 0xe0 {
+                    ((head & 0x1f) << 16) | pull(mut bits, 16)?
+                } else {
+                    return Error(Malformed)
+                }
+                if value > 999999 {
+                    return Error(Malformed)
+                }
+                list.push(mut eci, value)
+            },
+            0b1000 => {
+                return Error(Unsupported(Kanji))
+            },
+            0b0011 => {
+                return Error(Unsupported(StructuredAppend))
+            },
+            0b0101 => {
+                return Error(Unsupported(Fnc1First))
+            },
+            0b1001 => {
+                return Error(Unsupported(Fnc1Second))
+            },
+            _ => {
+                return Error(Unsupported(Reserved(mode)))
+            },
+        }
+    }
+    Ok(Decoded(data: take out, eci: take eci, version: version, level: level))
+}

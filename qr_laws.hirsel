@@ -1,0 +1,688 @@
+fn levels() -> Inline[qr.Level, 4] {
+    [qr.L, qr.M, qr.Q, qr.H]
+}
+
+/// Modules from hexadecimal, most significant bit first.
+fn matrix(size: u64, hex: String) -> Bytes {
+    let mut out: Bytes = list.new()
+    for b in string.as_bytes(hex) {
+        let nibble = if b > 57 {
+            b - 87
+        } else {
+            b - 48
+        }
+        for shift in [3u8, 2u8, 1u8, 0u8] {
+            if list.len(out) < size * size {
+                list.push(mut out, (nibble >> shift) & 1)
+            }
+        }
+    }
+    assert(list.len(out) == size * size)
+    out
+}
+
+fn unframed(symbol: qr.Symbol) -> Bytes {
+    let mut out: Bytes = list.new()
+    for y in 4 .. symbol.width - 4 {
+        let row = y * symbol.width
+        list.append(mut out, list.slice(symbol.modules, row + 4, row + symbol.width - 4))
+    }
+    out
+}
+
+/// How a symbol lands in an image. Lengths are in pixels, turns are clockwise.
+type Pose: send {
+    scale: f64,
+    left: u64,
+    top: u64,
+    turns: u64,
+    mirrored: bool,
+    inverted: bool,
+    skew: f64,
+    taper: f64
+}
+
+fn plain() -> Pose {
+    Pose(
+        scale: 3.0,
+        left: 0,
+        top: 0,
+        turns: 0,
+        mirrored: false,
+        inverted: false,
+        skew: 0.0,
+        taper: 0.0,
+    )
+}
+
+type Image {
+    pixels: Bytes,
+    width: u64,
+    height: u64
+}
+
+fn whole(x: f64) -> u64 {
+    result.unwrap((float.to_int(x) : Result[u64, FloatError]))
+}
+
+fn real(n: u64) -> f64 {
+    float.from_int(n)
+}
+
+/// Samples the framed modules at each pixel centre, on a light ground.
+fn draw(modules: Bytes, width: u64, pose: Pose) -> Image {
+    let side: f64 = float.from_int(width)
+    let span = side * pose.scale
+    let wide = pose.left + whole(float.ceil(span * (1.0 + pose.skew))) + 3
+    let high = pose.top + whole(float.ceil(span)) + 5
+    let (light, dark): (u8, u8) = if pose.inverted {
+        (0, 255)
+    } else {
+        (255, 0)
+    }
+    let mut pixels: Bytes = list.with_capacity(wide * high)
+    for py in 0 .. high {
+        let y = real(py) - real(pose.top) + 0.5
+        let depth = 1.0 - pose.taper * y / span
+        for px in 0 .. wide {
+            let x = real(px) - real(pose.left) + 0.5 - pose.skew * y
+            let u = x / (pose.scale * depth)
+            let v = y / (pose.scale * depth)
+            let mut tone = light
+            if u >= 0.0 && v >= 0.0 && u < side && v < side {
+                let (mut i, mut j) = (whole(float.floor(u)), whole(float.floor(v)))
+                if pose.mirrored {
+                    i = width - 1 - i
+                }
+                for _ in 0 .. pose.turns {
+                    let k = i
+                    i = j
+                    j = width - 1 - k
+                }
+                if modules[j * width + i] == 1 {
+                    tone = dark
+                }
+            }
+            list.push(mut pixels, tone)
+        }
+    }
+    Image(pixels: take pixels, width: wide, height: high)
+}
+
+fn read(image: Image) -> Result[qr_decode.Decoded, qr_decode.Error] {
+    qr_decode.decode(image.pixels, image.width, image.height, image.width, qr_decode.Gray8)
+}
+
+fn read_symbol(symbol: qr.Symbol) -> Result[qr_decode.Decoded, qr_decode.Error] {
+    read(draw(symbol.modules, symbol.width, plain()))
+}
+
+fn returned(got: Result[qr_decode.Decoded, qr_decode.Error], data: Bytes) -> bool {
+    match got {
+        Ok(found) => found.data == data,
+        Error(_) => false,
+    }
+}
+
+fn refused(got: Result[qr_decode.Decoded, qr_decode.Error], why: qr_decode.Error) -> bool {
+    match got {
+        Ok(_) => false,
+        Error(e) => e == why,
+    }
+}
+
+fn trials(cases: u64) -> std.prop.Config {
+    let mut c = std.prop.config()
+    c.cases = cases
+    c.case_steps = 2000000000
+    c.case_bytes = 33554432
+    c.max_shrinks = 30
+    c
+}
+
+fn tell(good: bool, take what: String) -> Result[(), String] {
+    if good {
+        Ok(())
+    } else {
+        Error(take what)
+    }
+}
+
+/// ISO/IEC 18004: the worked example of annex I, the format example of annex C,
+/// the version example of annex D and the centres of table E.1.
+@test
+fn qr_standard_worked_examples() -> Result[(), ()] {
+    let data = unhex("10200c566180ec11ec11ec11ec11ec11")
+    assert(qr.checks(data, 10) == unhex("a524d4c1ed36c7872c55"))
+    assert(qr.format_word(qr.M, 5) == 0b100000011001110)
+    assert(qr.version_word(7) == 0b000111110010010100)
+    assert(qr.alignment_centres(32) == [6, 34, 60, 86, 112, 138])
+    assert(qr.alignment_centres(39) == [6, 26, 54, 82, 110, 138, 166])
+    Ok(())
+}
+
+const ANNEX_I: String =
+    "fe5bfc13d06ea0bb7585dbabaec14507faafe01300be4be0ad4b08d53e1083c1f948005f33f9ac1057c5ba8965d6482ead2904036fef4a0"
+
+/// Matrices of the annex I message, and SHA-256 prefixes of the four levels'
+/// matrices joined for each version, all written by Zint.
+@test
+fn qr_matches_zint_at_every_version_and_level() -> Result[(), ()] {
+    let first = result.unwrap(qr.encode(b"01234567", qr.M, qr.Exact(1)))
+    assert(unframed(first) == matrix(21, ANNEX_I))
+    let expected = [
+        "4f0118fd0a0ac86e",
+        "004570bcd18742f5",
+        "5c80f87f7b23354d",
+        "88c6d1f9ad95588f",
+        "c8c12a3f2cdf0d6c",
+        "104099fe80ea412b",
+        "2356663ddc29ccde",
+        "84e4dc1482660e6b",
+        "9260d1c503b7fad6",
+        "00f202b3c7d29021",
+        "ec29d866266c4c6c",
+        "9543532562f48f08",
+        "7c9110a3edf7a604",
+        "fca70fb60d965409",
+        "43b2fd6f387b3db5",
+        "fac49aa64f90f7da",
+        "7ab53069c801e3fc",
+        "d79d72be928ac067",
+        "016768958ad150bd",
+        "581215f99398133f",
+        "1ab10a3815d74bfb",
+        "a65d5b02d51a4cd2",
+        "5d2158c0b0c501da",
+        "b633202a9be393d6",
+        "406eaa56883bbf47",
+        "855db96efe3000c3",
+        "520b4798c5cc6927",
+        "3a62b385f14f0340",
+        "dc8b1596447d3d38",
+        "4a414644b61d3537",
+        "54f2285993848f86",
+        "9c0e93889f713670",
+        "ab4089a30ff1b442",
+        "6deddc1516739da5",
+        "0a06dec8bece42d5",
+        "fa6b7057d789f0ad",
+        "c3caa5a748a27cef",
+        "1e451f7929291dbc",
+        "112e042594b35623",
+        "63a2b7acca31d2ad",
+    ]
+    for version in 1u64 ..= 40 {
+        let mut joined = std.sha256.start()
+        for level in levels() {
+            let symbol = result.unwrap(qr.encode(b"01234567", level, qr.Exact(version)))
+            for module in unframed(symbol) {
+                std.sha256.add_byte(mut joined, module)
+            }
+        }
+        let digest = std.sha256.finish(joined)
+        let known = unhex(expected[version - 1])
+        for i in 0u64 .. 8 {
+            assert(digest[i] == known[i])
+        }
+    }
+    Ok(())
+}
+
+/// Zint splits this text over byte, alphanumeric and numeric segments after ECI 26.
+@test
+fn qr_reads_mixed_segments_from_zint() -> Result[(), ()] {
+    let modules = matrix(
+        29,
+        "fe2ccbfc13fb106e8928bb744ec5dba1edaec17b1d07faaaafe00a4e0096f9650660598b93c82437d956ba1cb30b2bd26895c31b87962a3bd9d9aa7fd6e34c898a68e90b0e48fb1d7b71a9fc8072ec7ff91d6a105e9f1bba038fa5d65d2c6e953cab0442c75feb20910",
+    )
+    let mut pose = plain()
+    pose.left = 14
+    pose.top = 14
+    let found = result.unwrap(read(draw(modules, 29, pose)))
+    assert(found.eci == [26] && found.version == 3 && found.level == qr.M)
+    assert(result.unwrap(qr_decode.text(found)) == "ID 2026-12-26 1234567890123456 straße")
+    Ok(())
+}
+
+type Sample: key + send {
+    version: u64,
+    level: qr.Level,
+    data: Bytes
+}
+
+/// Payloads of all three modes, half of them within a byte of capacity.
+fn sample(last: u64) -> std.prop.Gen[Sample] {
+    std.prop.map_shown(
+        std.prop.triple(
+            std.prop.pair(std.prop.u64_in(1, last), std.prop.u64_in(0, 3)),
+            std.prop.pair(std.prop.u64_in(0, 2), std.prop.u64_in(0, 5999)),
+            std.prop.bytes_of(1, 24),
+        ),
+        fn(raw: ((u64, u64), (u64, u64), Bytes)) -> Sample {
+            let ((version, l), (mode, pick), seed) = raw
+            let level = levels()[l]
+            let room = option.unwrap(qr.byte_capacity(version, level))
+            let size = if pick < 3000 {
+                room - pick % 2
+            } else {
+                pick % (room + 1)
+            }
+            let mut data: Bytes = list.new()
+            for i in 0 .. size {
+                let b = int.wrapping_add(seed[i % list.len(seed)], int.truncate(i / 24))
+                list.push(
+                    mut data,
+                    match mode {
+                        0 => b,
+                        1 => 48 + b % 10,
+                        _ => 65 + b % 26,
+                    },
+                )
+            }
+            Sample(version: version, level: level, data: take data)
+        },
+        fn(s: Sample, mut out: String) {
+            string.push(mut out, "version \(s.version), level \(level_name(s.level)), ")
+            string.push(mut out, std.hex.encode(s.data))
+        },
+    )
+}
+
+fn level_name(level: qr.Level) -> String {
+    match level {
+        qr.L => "L",
+        qr.M => "M",
+        qr.Q => "Q",
+        qr.H => "H",
+    }
+}
+
+fn pose_of(raw: ((u64, u64), (u64, u64), (bool, bool)), width: u64) -> Pose {
+    let ((left, top), (steps, turns), (mirrored, inverted)) = raw
+    // Pixels per module: 1, 2, 2.25 and so on.
+    let quarters = if steps == 0 {
+        4u64
+    } else {
+        order.min(steps + 7, order.max(8, 1600 / width))
+    }
+    let mut pose = plain()
+    pose.scale = float.from_int(quarters) / 4.0
+    pose.left = left
+    pose.top = top
+    pose.turns = turns
+    pose.mirrored = mirrored
+    pose.inverted = inverted
+    pose
+}
+
+fn poses() -> std.prop.Gen[((u64, u64), (u64, u64), (bool, bool))] {
+    std.prop.triple(
+        std.prop.pair(std.prop.u64_in(0, 9), std.prop.u64_in(0, 9)),
+        std.prop.pair(std.prop.u64_in(0, 11), std.prop.u64_in(0, 3)),
+        std.prop.pair(std.prop.bool_(), std.prop.bool_()),
+    )
+}
+
+@test
+fn qr_round_trips_through_images() -> Result[(), ()] {
+    std.prop.check(
+        trials(200),
+        std.prop.pair(sample(40), poses()),
+        fn(raw: (Sample, ((u64, u64), (u64, u64), (bool, bool)))) -> Result[(), String] {
+            let (s, placed) = raw
+            let Ok(symbol) = qr.encode(s.data, s.level, qr.Exact(s.version)) else {
+                return Error("refused within capacity")
+            }
+            let image = draw(symbol.modules, symbol.width, pose_of(placed, symbol.width))
+            match read(image) {
+                Ok(
+                    found,
+                ) => tell(
+                    found.data == s.data
+                        && found.version == s.version
+                        && found.level == s.level
+                        && list.is_empty(found.eci),
+                    "misread",
+                ),
+                Error(_) => Error("not read"),
+            }
+        },
+    )
+}
+
+/// A leaning page seen at an angle, unevenly lit, with specks.
+@test
+fn qr_reads_skewed_shaded_and_speckled_images() -> Result[(), ()] {
+    std.prop.check(
+        trials(40),
+        std.prop.triple(
+            sample(10),
+            std.prop.pair(std.prop.u64_in(0, 12), std.prop.u64_in(0, 12)),
+            std.prop.list_of(std.prop.u64_in(0, 1000000), 0, 60),
+        ),
+        fn(raw: (Sample, (u64, u64), List[u64])) -> Result[(), String] {
+            let (s, (skew, taper), specks) = raw
+            let symbol = result.unwrap(qr.encode(s.data, s.level, qr.Exact(s.version)))
+            let mut pose = plain()
+            pose.scale = 4.5
+            pose.skew = float.from_int(skew) / 100.0
+            pose.taper = float.from_int(taper) / 100.0
+            let mut image = draw(symbol.modules, symbol.width, pose)
+            for i in 0 .. list.len(image.pixels) {
+                let shade = 40 + 110 * (i % image.width) / image.width
+                let tone: u64 = int.widen(image.pixels[i])
+                image.pixels[i] = int.narrow(shade + tone * 80 / 255)
+            }
+            for speck in specks {
+                let at = speck % list.len(image.pixels)
+                image.pixels[at] = 255 - image.pixels[at]
+            }
+            tell(returned(read(image), s.data), "not read")
+        },
+    )
+}
+
+/// Inverts every module of one codeword, counted in stream order.
+fn spoil(mut symbol: qr.Symbol, path: List[u32], codeword: u64, pattern: u8) {
+    let size = symbol.width - 8
+    for bit in 0u64 .. 8 {
+        let cell: u64 = int.widen(path[8 * codeword + bit])
+        let at = (cell / size + 4) * symbol.width + cell % size + 4
+        symbol.modules[at] ^= (pattern >> int.truncate(bit)) & 1
+    }
+}
+
+fn path_of(symbol: qr.Symbol) -> List[u32] {
+    qr.data_path(qr.template(symbol.version), symbol.width - 8)
+}
+
+/// The last codewords deal check codewords to the blocks in turn, so a run of
+/// blocks * n there puts n errors in every block.
+@test
+fn qr_corrects_every_block_to_capacity() -> Result[(), ()] {
+    std.prop.check(
+        trials(40),
+        std.prop.triple(sample(40), std.prop.u64_in(0, 100000), std.prop.u64_in(1, 255)),
+        fn(raw: (Sample, u64, u64)) -> Result[(), String] {
+            let (s, start, pattern) = raw
+            let mut symbol = result.unwrap(qr.encode(s.data, s.level, qr.Exact(s.version)))
+            let path = path_of(symbol)
+            let blocks = qr.block_count(s.version, s.level)
+            let run = blocks * qr_decode.correctable(s.version, s.level)
+            let total = qr.total_codewords(s.version)
+            let checks = blocks * qr.check_codewords(s.version, s.level)
+            let first = total - checks + start % (checks - run + 1)
+            let mut hurt = clone(symbol)
+            for i in first .. first + run {
+                spoil(mut hurt, path, i, int.narrow(pattern))
+            }
+            // The first codewords are data, one from each block.
+            for i in 0 .. run / blocks {
+                spoil(mut symbol, path, i * blocks, int.narrow(pattern))
+            }
+            if s.version == 1 || blocks == 1 {
+                tell(returned(read_symbol(symbol), s.data), "data errors kept")?
+            }
+            tell(returned(read_symbol(hurt), s.data), "check errors kept")
+        },
+    )
+}
+
+/// With d check codewords and t corrected, any two valid blocks differ in d + 1
+/// places, so t + 1 to d - t errors are always noticed. That range is empty
+/// above version 3, where a misread is improbable instead.
+@test
+fn qr_refuses_errors_beyond_capacity() -> Result[(), ()] {
+    let small: Inline[
+        (u64, qr.Level, u64, u64),
+        6,
+    ] = [
+        (1, qr.L, 2, 7),
+        (1, qr.M, 4, 10),
+        (1, qr.Q, 6, 13),
+        (1, qr.H, 8, 17),
+        (2, qr.L, 4, 10),
+        (3, qr.L, 7, 15),
+    ]
+    std.prop.check(
+        trials(60),
+        std.prop.triple(
+            std.prop.pair(std.prop.u64_in(0, 5), std.prop.u64_in(0, 9)),
+            std.prop.bytes_of(1, 7),
+            std.prop.list_of(std.prop.pair(std.prop.u64_in(0, 99), std.prop.u64_in(1, 255)), 9, 9),
+        ),
+        fn(raw: ((u64, u64), Bytes, List[(u64, u64)])) -> Result[(), String] {
+            let ((which, extra), data, hits) = raw
+            let (version, level, most, checks) = small[which]
+            let mut symbol = result.unwrap(qr.encode(data, level, qr.Exact(version)))
+            let path = path_of(symbol)
+            let total = qr.total_codewords(version)
+            let mut hurt: List[u64] = list.new()
+            for i in 0 .. most + 1 + extra % (checks - 2 * most) {
+                let (at, pattern) = hits[i]
+                let mut at = at % total
+                while list.contains(hurt, at) {
+                    at = (at + 1) % total
+                }
+                list.push(mut hurt, at)
+                spoil(mut symbol, path, at, int.narrow(pattern))
+                if i + 1 == most {
+                    tell(returned(read_symbol(symbol), data), "capacity not reached")?
+                }
+            }
+            tell(refused(read_symbol(symbol), qr_decode.Uncorrectable), "errors accepted")
+        },
+    )
+}
+
+/// Capacities of ISO/IEC 18004 table 7 in digits, alphanumeric characters and bytes.
+@test
+fn qr_capacities_and_smallest_version() -> Result[(), ()] {
+    let table: Inline[
+        (u64, qr.Level, u64, u64, u64),
+        10,
+    ] = [
+        (1, qr.L, 41, 25, 17),
+        (1, qr.H, 17, 10, 7),
+        (9, qr.M, 432, 262, 180),
+        (10, qr.L, 652, 395, 271),
+        (26, qr.Q, 1804, 1094, 751),
+        (27, qr.H, 1501, 910, 625),
+        (40, qr.L, 7089, 4296, 2953),
+        (40, qr.M, 5596, 3391, 2331),
+        (40, qr.Q, 3993, 2420, 1663),
+        (40, qr.H, 3057, 1852, 1273),
+    ]
+    for (version, level, digits, letters, octets) in table {
+        assert(qr.byte_capacity(version, level) == Some(octets))
+        for (n, b) in [(digits, 57u8), (letters, 90u8), (octets, 122u8)] {
+            let full = result.unwrap(qr.encode(list.filled(n, b), level, qr.Smallest))
+            assert(full.version == version)
+            let over = list.filled(n + 1, b)
+            assert(result.err(qr.encode(over, level, qr.Exact(version))) == Some(qr.TooLarge))
+            match qr.encode(over, level, qr.Smallest) {
+                Ok(next) => assert(next.version == version + 1),
+                Error(e) => assert(version == 40 && e == qr.TooLarge),
+            }
+        }
+    }
+    for version in [0u64, 41u64, 0xffffffffffffffffu64] {
+        assert(result.err(qr.encode(b"1", qr.L, qr.Exact(version))) == Some(qr.InvalidVersion))
+        assert(qr.byte_capacity(version, qr.L) == None)
+    }
+    Ok(())
+}
+
+/// Reads a hand-packed bit stream, padded with zeroes, from a version 1-L symbol.
+fn stream(hex: String) -> Result[qr_decode.Decoded, qr_decode.Error] {
+    let mut data = unhex(hex)
+    while list.len(data) < 19 {
+        list.push(mut data, 0)
+    }
+    read_symbol(qr.assemble(data, 1, qr.L))
+}
+
+@test
+fn qr_bit_stream_refusals() -> Result[(), ()] {
+    assert(refused(stream("80"), qr_decode.Unsupported(qr_decode.Kanji)))
+    assert(refused(stream("30"), qr_decode.Unsupported(qr_decode.StructuredAppend)))
+    assert(refused(stream("50"), qr_decode.Unsupported(qr_decode.Fnc1First)))
+    assert(refused(stream("90"), qr_decode.Unsupported(qr_decode.Fnc1Second)))
+    assert(refused(stream("60"), qr_decode.Unsupported(qr_decode.Reserved(6))))
+    // 18 bytes announced where 17 fit, digits 1023, letter pair 2047, ECI prefix 111.
+    assert(refused(stream("4120"), qr_decode.Malformed))
+    assert(refused(stream("100fff"), qr_decode.Malformed))
+    assert(refused(stream("2017ff"), qr_decode.Malformed))
+    assert(refused(stream("7f"), qr_decode.Malformed))
+    let latin = result.unwrap(stream("70340141"))
+    assert(latin.data == b"A" && latin.eci == [3])
+    assert(result.err(qr_decode.text(latin)) == Some(qr_decode.UnsupportedEci(3)))
+    let torn = result.unwrap(stream("401ff0"))
+    assert(torn.data == b"\xff")
+    assert(result.err(qr_decode.text(torn)) == Some(qr_decode.InvalidUtf8))
+    Ok(())
+}
+
+@test
+fn qr_text_declares_utf8_only_when_needed() -> Result[(), ()] {
+    let cases: Inline[(String, List[u64]), 2] = [("https://hirsel.ai/", []), ("Þór → 世界", [26])]
+    for (text, eci) in cases {
+        let symbol = result.unwrap(qr.encode_text(text, qr.Q, qr.Smallest))
+        let found = result.unwrap(read_symbol(symbol))
+        assert(found.eci == eci)
+        assert(result.unwrap(qr_decode.text(found)) == text)
+    }
+    Ok(())
+}
+
+fn flip(mut symbol: qr.Symbol, cell: u64) {
+    let size = symbol.width - 8
+    symbol.modules[(cell / size + 4) * symbol.width + cell % size + 4] ^= 1
+}
+
+fn lighten(mut symbol: qr.Symbol, cell: u64) {
+    let size = symbol.width - 8
+    symbol.modules[(cell / size + 4) * symbol.width + cell % size + 4] = 0
+}
+
+/// Either copy of the format and version information is enough, each corrects
+/// three modules, and losing both has its own refusal.
+@test
+fn qr_format_and_version_copies() -> Result[(), ()] {
+    let data = b"https://hirsel.ai/"
+    let symbol = result.unwrap(qr.encode(data, qr.M, qr.Exact(7)))
+    for side in [0u64, 1u64] {
+        let mut hurt = clone(symbol)
+        for i in 0u64 .. 15 {
+            let (first, second) = qr.format_cells(45, i)
+            if side == 0 || i < 3 {
+                flip(mut hurt, first)
+            }
+            if side == 1 || i < 3 {
+                flip(mut hurt, second)
+            }
+        }
+        for i in 0u64 .. 18 {
+            let (first, second) = qr.version_cells(45, i)
+            if side == 0 || i < 3 {
+                flip(mut hurt, first)
+            }
+            if side == 1 || i < 3 {
+                flip(mut hurt, second)
+            }
+        }
+        assert(returned(read_symbol(hurt), data))
+    }
+    // All light is five modules or more from every format word read in either
+    // direction, and eight from every version word.
+    let mut unformatted = clone(symbol)
+    let mut unversioned = clone(symbol)
+    for i in 0u64 .. 18 {
+        if i < 15 {
+            let (first, second) = qr.format_cells(45, i)
+            lighten(mut unformatted, first)
+            lighten(mut unformatted, second)
+        }
+        let (first, second) = qr.version_cells(45, i)
+        lighten(mut unversioned, first)
+        lighten(mut unversioned, second)
+    }
+    assert(refused(read_symbol(unformatted), qr_decode.InvalidFormat))
+    assert(refused(read_symbol(unversioned), qr_decode.InvalidVersion))
+    Ok(())
+}
+
+@test
+fn qr_image_refusals() -> Result[(), ()] {
+    let data = b"quiet"
+    let symbol = result.unwrap(qr.encode(data, qr.H, qr.Smallest))
+    let image = draw(symbol.modules, symbol.width, plain())
+    let (w, h) = (image.width, image.height)
+    let big = 0xffffffffffffffffu64
+    for (
+        width,
+        height,
+        stride,
+    ) in [
+        (0u64, h, w),
+        (w, 0u64, w),
+        (w, h, w - 1),
+        (w, h + 1, w),
+        (w, h - 1, w),
+        (w, h, w + 1),
+        (big, big, big),
+        (big, 1u64, big),
+    ] {
+        for format in [qr_decode.Gray8, qr_decode.Rgba8] {
+            let got = qr_decode.decode(image.pixels, width, height, stride, format)
+            assert(refused(got, qr_decode.InvalidDimensions))
+        }
+    }
+    let exact = qr_decode.decode_limit(image.pixels, w, h, w, qr_decode.Gray8, w * h)
+    assert(returned(exact, data))
+    let over = qr_decode.decode_limit(image.pixels, w, h, w, qr_decode.Gray8, w * h - 1)
+    assert(refused(over, qr_decode.ImageTooLarge))
+    let blank = Image(pixels: list.filled(4096, 200), width: 64, height: 64)
+    assert(refused(read(blank), qr_decode.NotFound))
+    // The symbol on ink up to its edge has no quiet zone.
+    let mut surrounded = clone(symbol.modules)
+    for i in 0 .. list.len(surrounded) {
+        let (x, y) = (i % symbol.width, i / symbol.width)
+        if order.min(x, y) < 4 || order.max(x, y) >= symbol.width - 4 {
+            surrounded[i] = 1
+        }
+    }
+    let tight = draw(surrounded, symbol.width, plain())
+    assert(refused(read(tight), qr_decode.MissingQuietZone))
+    Ok(())
+}
+
+/// Black at the module's opacity over padding that must not be read.
+@test
+fn qr_composites_alpha_over_white() -> Result[(), ()] {
+    let data = b"alpha"
+    let symbol = result.unwrap(qr.encode(data, qr.L, qr.Smallest))
+    let image = draw(symbol.modules, symbol.width, plain())
+    let stride = 4 * image.width + 7
+    let mut pixels: Bytes = list.new()
+    for y in 0 .. image.height {
+        for x in 0 .. image.width {
+            let clear = image.pixels[y * image.width + x] == 255
+            list.append(
+                mut pixels,
+                if clear {
+                    [0, 0, 0, 0]
+                } else {
+                    [0, 0, 90, 200]
+                },
+            )
+        }
+        if y + 1 < image.height {
+            list.append(mut pixels, [0, 0, 0, 255, 0, 0, 0])
+        }
+    }
+    let got = qr_decode.decode(pixels, image.width, image.height, stride, qr_decode.Rgba8)
+    assert(returned(got, data))
+    Ok(())
+}

@@ -1,0 +1,751 @@
+//! QR Code symbols of ISO/IEC 18004, versions 1 to 40.
+
+/// Recovery capacity: about 7, 15, 25 and 30 percent of the codewords.
+pub type Level: key + send = L | M | Q | H
+
+/// Exact versions run from 1 to 40.
+pub type Version: key + send = Smallest | Exact(u64)
+
+/// Square, row-major modules, 1 for dark and 0 for light. `width` counts the
+/// 4-module quiet zone on every side, so `modules` can be drawn as it stands.
+pub type Symbol: key + send {
+    width: u64,
+    modules: Bytes,
+    version: u64,
+    level: Level,
+    mask: u8
+}
+
+pub type EncodeError: key + send = InvalidVersion | TooLarge
+
+pub const QUIET_ZONE: u64 = 4
+
+/// Uses numeric or alphanumeric mode when every byte allows it, otherwise byte
+/// mode. Declares no character set.
+pub fn encode(data: Bytes, level: Level, version: Version) -> Result[Symbol, EncodeError] {
+    encode_marked(data, level, version, false)
+}
+
+/// Like `encode`, preceded by ECI 26 (UTF-8) when the text is not ASCII.
+pub fn encode_text(text: String, level: Level, version: Version) -> Result[Symbol, EncodeError] {
+    let data = string.as_bytes(text)
+    encode_marked(
+        data,
+        level,
+        version,
+        list.any(
+            data,
+            fn(b: u8) -> bool {
+                b > 127
+            },
+        ),
+    )
+}
+
+/// Largest byte-mode payload, or `None` for a version outside 1 to 40.
+pub fn byte_capacity(version: u64, level: Level) -> Option[u64] noalloc {
+    if version < 1 || version > 40 {
+        return None
+    }
+    Some(data_codewords(version, level) - (4 + count_width(Octets, version) + 7) / 8)
+}
+
+type Mode: key = Numeric | Alphanumeric | Octets
+
+pkg const LIGHT: u8 = 0
+
+pkg const DARK: u8 = 1
+
+/// Template cells that carry the bit stream.
+pkg const DATA: u8 = 2
+
+/// Template cells that carry format information.
+pkg const FORMAT: u8 = 3
+
+pkg const ALPHANUMERIC: FrozenBytes = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
+
+fn alphanumeric(b: u8) -> Option[u64] noalloc {
+    list.find_byte(bytebuf.as_bytes(ALPHANUMERIC), 0, 45, b)
+}
+
+fn mode_of(data: Bytes) -> Mode {
+    if list.is_empty(data) {
+        return Octets
+    }
+    let mut mode = Numeric
+    for b in data {
+        if !int.is_ascii_digit(b) {
+            if alphanumeric(b) == None {
+                return Octets
+            }
+            mode = Alphanumeric
+        }
+    }
+    mode
+}
+
+/// Width of the character count, by mode and version (ISO/IEC 18004 table 3).
+fn count_width(mode: Mode, version: u64) -> u64 noalloc {
+    let step: u64 = if version < 10 {
+        0
+    } else if version < 27 {
+        1
+    } else {
+        2
+    }
+    match mode {
+        Numeric => 10 + 2 * step,
+        Alphanumeric => 9 + 2 * step,
+        Octets => if step == 0 {
+            8
+        } else {
+            16
+        },
+    }
+}
+
+pkg fn numeric_width(version: u64) -> u64 noalloc {
+    count_width(Numeric, version)
+}
+
+pkg fn alphanumeric_width(version: u64) -> u64 noalloc {
+    count_width(Alphanumeric, version)
+}
+
+pkg fn octet_width(version: u64) -> u64 noalloc {
+    count_width(Octets, version)
+}
+
+fn payload_bits(mode: Mode, n: u64) -> u64 noalloc {
+    match mode {
+        Numeric => 10 * (n / 3)
+            + if n % 3 == 0 {
+                0
+            } else {
+                3 * (n % 3) + 1
+            },
+        Alphanumeric => 11 * (n / 2) + 6 * (n % 2),
+        Octets => 8 * n,
+    }
+}
+
+type BitSink {
+    out: Bytes,
+    partial: u64,
+    count: u64
+}
+
+fn put(mut sink: BitSink, value: u64, width: u64) {
+    sink.partial = (sink.partial << width) | value
+    sink.count += width
+    while sink.count >= 8 {
+        sink.count -= 8
+        list.push(mut sink.out, int.truncate(sink.partial >> sink.count))
+        sink.partial &= (1 << sink.count) - 1
+    }
+}
+
+fn encode_marked(
+    data: Bytes,
+    level: Level,
+    version: Version,
+    utf8: bool,
+) -> Result[Symbol, EncodeError] {
+    let mode = mode_of(data)
+    // A longer payload fits no version, and its bit count could overflow.
+    if list.len(data) > 7089 {
+        if let Exact(v) = version {
+            if v < 1 || v > 40 {
+                return Error(InvalidVersion)
+            }
+        }
+        return Error(TooLarge)
+    }
+    let body = payload_bits(mode, list.len(data))
+        + if utf8 {
+            16
+        } else {
+            4
+        }
+    let chosen = match version {
+        Exact(v) => {
+            if v < 1 || v > 40 {
+                return Error(InvalidVersion)
+            }
+            v
+        },
+        Smallest => {
+            let mut v: u64 = 1
+            while v < 40 && body + count_width(mode, v) > 8 * data_codewords(v, level) {
+                v += 1
+            }
+            v
+        },
+    }
+    let capacity = data_codewords(chosen, level)
+    if body + count_width(mode, chosen) > 8 * capacity {
+        return Error(TooLarge)
+    }
+    let mut sink = BitSink(out: list.with_capacity(capacity), partial: 0, count: 0)
+    if utf8 {
+        put(mut sink, 0b0111, 4)
+        put(mut sink, 26, 8)
+    }
+    put(
+        mut sink,
+        match mode {
+            Numeric => 0b0001,
+            Alphanumeric => 0b0010,
+            Octets => 0b0100,
+        },
+        4,
+    )
+    put(mut sink, list.len(data), count_width(mode, chosen))
+    write_payload(mut sink, data, mode)
+    // The terminator is cut short when fewer than four bits remain.
+    let free = 8 * capacity - (8 * list.len(sink.out) + sink.count)
+    put(
+        mut sink,
+        0,
+        if free < 4 {
+            free
+        } else {
+            4
+        },
+    )
+    if sink.count > 0 {
+        let fill = 8 - sink.count
+        put(mut sink, 0, fill)
+    }
+    let mut pad: u8 = 0xec
+    while list.len(sink.out) < capacity {
+        list.push(mut sink.out, pad)
+        pad ^= 0xec ^ 0x11
+    }
+    Ok(assemble(sink.out, chosen, level))
+}
+
+fn write_payload(mut sink: BitSink, data: Bytes, mode: Mode) {
+    let group: u64 = match mode {
+        Numeric => 3,
+        Alphanumeric => 2,
+        Octets => 1,
+    }
+    let mut at: u64 = 0
+    while at < list.len(data) {
+        let end = if at + group < list.len(data) {
+            at + group
+        } else {
+            list.len(data)
+        }
+        let mut value: u64 = 0
+        for i in at .. end {
+            value = match mode {
+                Numeric => value * 10 + int.widen(data[i] - b'0'),
+                Alphanumeric => value * 45 + option.unwrap(alphanumeric(data[i])),
+                Octets => int.widen(data[i]),
+            }
+        }
+        put(mut sink, value, payload_bits(mode, end - at))
+        at = end
+    }
+}
+
+/// Builds the symbol for exactly `data_codewords(version, level)` codewords.
+pkg fn assemble(data: Bytes, version: u64, level: Level) -> Symbol {
+    let size = side(version)
+    let cells = template(version)
+    let path = data_path(cells, size)
+    let stream = interleave(data, version, level)
+    let mut modules: Bytes = list.with_capacity(size * size)
+    for cell in cells {
+        list.push(
+            mut modules,
+            if cell == DARK {
+                DARK
+            } else {
+                LIGHT
+            },
+        )
+    }
+    for i in 0u64 .. 8 * list.len(stream) {
+        modules[path[i]] = (stream[i / 8] >> int.truncate(7 - i % 8)) & 1
+    }
+    let mut best: u8 = 0
+    let mut lowest = 0xffffffffffffffffu64
+    for mask in 0u8 .. 8 {
+        apply_mask(mut modules, path, size, mask)
+        write_format(mut modules, size, format_word(level, mask))
+        let score = penalty(modules, size)
+        if score < lowest {
+            lowest = score
+            best = mask
+        }
+        // The mask is its own inverse.
+        apply_mask(mut modules, path, size, mask)
+    }
+    apply_mask(mut modules, path, size, best)
+    write_format(mut modules, size, format_word(level, best))
+    let width = size + 2 * QUIET_ZONE
+    let mut framed = list.filled(width * width, LIGHT)
+    for y in 0u64 .. size {
+        let row = list.slice(modules, y * size, (y + 1) * size)
+        list.copy_from_slice(mut framed, (y + QUIET_ZONE) * width + QUIET_ZONE, row)
+    }
+    Symbol(width: width, modules: take framed, version: version, level: level, mask: best)
+}
+
+pkg fn side(version: u64) -> u64 noalloc {
+    17 + 4 * version
+}
+
+/// Codewords left after the function patterns, before error correction.
+pkg fn total_codewords(version: u64) -> u64 noalloc {
+    let size = side(version)
+    let mut cells = size * size - 3 * 64 - 2 * (size - 16) - 31
+    if version > 1 {
+        let n = version / 7 + 2
+        cells -= 25 * (n * n - 3) - 10 * (n - 2)
+    }
+    if version >= 7 {
+        cells -= 36
+    }
+    cells / 8
+}
+
+// ISO/IEC 18004 table 9, one byte per version from 1 to 40.
+
+const CHECKS_L: FrozenBytes =
+    b"\x07\x0a\x0f\x14\x1a\x12\x14\x18\x1e\x12\x14\x18\x1a\x1e\x16\x18\x1c\x1e\x1c\x1c\x1c\x1c\x1e\x1e\x1a\x1c\x1e\x1e\x1e\x1e\x1e\x1e\x1e\x1e\x1e\x1e\x1e\x1e\x1e\x1e"
+
+const CHECKS_M: FrozenBytes =
+    b"\x0a\x10\x1a\x12\x18\x10\x12\x16\x16\x1a\x1e\x16\x16\x18\x18\x1c\x1c\x1a\x1a\x1a\x1a\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c"
+
+const CHECKS_Q: FrozenBytes =
+    b"\x0d\x16\x12\x1a\x12\x18\x12\x16\x14\x18\x1c\x1a\x18\x14\x1e\x18\x1c\x1c\x1a\x1e\x1c\x1e\x1e\x1e\x1e\x1c\x1e\x1e\x1e\x1e\x1e\x1e\x1e\x1e\x1e\x1e\x1e\x1e\x1e\x1e"
+
+const CHECKS_H: FrozenBytes =
+    b"\x11\x1c\x16\x10\x16\x1c\x1a\x1a\x18\x1c\x18\x1c\x16\x18\x18\x1e\x1c\x1c\x1a\x1c\x1e\x18\x1e\x1e\x1e\x1e\x1e\x1e\x1e\x1e\x1e\x1e\x1e\x1e\x1e\x1e\x1e\x1e\x1e\x1e"
+
+const BLOCKS_L: FrozenBytes =
+    b"\x01\x01\x01\x01\x01\x02\x02\x02\x02\x04\x04\x04\x04\x04\x06\x06\x06\x06\x07\x08\x08\x09\x09\x0a\x0c\x0c\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x13\x14\x15\x16\x18\x19"
+
+const BLOCKS_M: FrozenBytes =
+    b"\x01\x01\x01\x02\x02\x04\x04\x04\x05\x05\x05\x08\x09\x09\x0a\x0a\x0b\x0d\x0e\x10\x11\x11\x12\x14\x15\x17\x19\x1a\x1c\x1d\x1f\x21\x23\x25\x26\x28\x2b\x2d\x2f\x31"
+
+const BLOCKS_Q: FrozenBytes =
+    b"\x01\x01\x02\x02\x04\x04\x06\x06\x08\x08\x08\x0a\x0c\x10\x0c\x11\x10\x12\x15\x14\x17\x17\x19\x1b\x1d\x22\x22\x23\x26\x28\x2b\x2d\x30\x33\x35\x38\x3b\x3e\x41\x44"
+
+const BLOCKS_H: FrozenBytes =
+    b"\x01\x01\x02\x04\x04\x04\x05\x06\x08\x08\x0b\x0b\x10\x10\x12\x10\x13\x15\x19\x19\x19\x22\x1e\x20\x23\x25\x28\x2a\x2d\x30\x33\x36\x39\x3c\x3f\x42\x46\x4a\x4d\x51"
+
+/// Error-correction codewords per block (ISO/IEC 18004 table 9).
+pkg fn check_codewords(version: u64, level: Level) -> u64 noalloc {
+    let row = match level {
+        L => bytebuf.as_bytes(CHECKS_L),
+        M => bytebuf.as_bytes(CHECKS_M),
+        Q => bytebuf.as_bytes(CHECKS_Q),
+        H => bytebuf.as_bytes(CHECKS_H),
+    }
+    int.widen(row[version - 1])
+}
+
+/// Error-correction blocks (ISO/IEC 18004 table 9).
+pkg fn block_count(version: u64, level: Level) -> u64 noalloc {
+    let row = match level {
+        L => bytebuf.as_bytes(BLOCKS_L),
+        M => bytebuf.as_bytes(BLOCKS_M),
+        Q => bytebuf.as_bytes(BLOCKS_Q),
+        H => bytebuf.as_bytes(BLOCKS_H),
+    }
+    int.widen(row[version - 1])
+}
+
+pkg fn data_codewords(version: u64, level: Level) -> u64 noalloc {
+    total_codewords(version) - block_count(version, level) * check_codewords(version, level)
+}
+
+/// Annex E spaces the alignment centres evenly from the far edge. The gap after
+/// the first centre, at 6, takes up the remainder.
+const ALIGNMENT_STEP: FrozenBytes =
+    b"\x00\x0c\x10\x14\x18\x1c\x10\x12\x14\x16\x18\x1a\x1c\x14\x16\x18\x18\x1a\x1c\x1c\x16\x18\x18\x1a\x1a\x1c\x1c\x18\x18\x1a\x1a\x1a\x1c\x1c\x18\x1a\x1a\x1a\x1c\x1c"
+
+pkg fn alignment_centres(version: u64) -> List[u64] {
+    if version < 2 {
+        return []
+    }
+    let n = version / 7 + 2
+    let step: u64 = int.widen(bytebuf.as_bytes(ALIGNMENT_STEP)[version - 1])
+    let mut out: List[u64] = [6]
+    for i in 1 .. n {
+        list.push(mut out, 4 * version + 10 - step * (n - 1 - i))
+    }
+    out
+}
+
+fn apart(a: u64, b: u64) -> u64 noalloc {
+    if a > b {
+        a - b
+    } else {
+        b - a
+    }
+}
+
+/// Function patterns as LIGHT and DARK, everything else as DATA or FORMAT.
+pkg fn template(version: u64) -> Bytes {
+    let size = side(version)
+    let mut out = list.filled(size * size, DATA)
+    for i in 8 .. size - 8 {
+        let tone = if i % 2 == 0 {
+            DARK
+        } else {
+            LIGHT
+        }
+        out[6 * size + i] = tone
+        out[i * size + 6] = tone
+    }
+    for i in 0u64 .. 9 {
+        out[8 * size + i] = FORMAT
+        out[i * size + 8] = FORMAT
+    }
+    for i in size - 8 .. size {
+        out[8 * size + i] = FORMAT
+        out[i * size + 8] = FORMAT
+    }
+    out[6 * size + 8] = DARK
+    out[8 * size + 6] = DARK
+    out[(size - 8) * size + 8] = DARK
+    // Each finder pattern with its separator.
+    for y in 0u64 .. 8 {
+        for x in 0u64 .. 8 {
+            let ring = order.max(apart(x, 3), apart(y, 3))
+            let tone = if ring == 2 || ring == 4 {
+                LIGHT
+            } else {
+                DARK
+            }
+            out[y * size + x] = tone
+            out[y * size + size - 1 - x] = tone
+            out[(size - 1 - y) * size + x] = tone
+        }
+    }
+    let centres = alignment_centres(version)
+    for cy in centres {
+        for cx in centres {
+            if (cx == 6 && (cy == 6 || cy == size - 7)) || (cy == 6 && cx == size - 7) {
+                continue
+            }
+            for y in cy - 2 .. cy + 3 {
+                for x in cx - 2 .. cx + 3 {
+                    out[y * size + x] = if order.max(apart(x, cx), apart(y, cy)) == 1 {
+                        LIGHT
+                    } else {
+                        DARK
+                    }
+                }
+            }
+        }
+    }
+    if version >= 7 {
+        let word = version_word(version)
+        for i in 0u64 .. 18 {
+            let (above, left) = version_cells(size, i)
+            let tone: u8 = int.truncate((word >> i) & 1)
+            out[above] = tone
+            out[left] = tone
+        }
+    }
+    out
+}
+
+/// Cells of bit i of the version information, above the bottom left finder's
+/// mirror image and left of it.
+pkg fn version_cells(size: u64, i: u64) -> (u64, u64) noalloc {
+    let near = i / 3
+    let far = size - 11 + i % 3
+    (near * size + far, far * size + near)
+}
+
+/// Cells of bit i of the format information, around the top left finder and
+/// split between the other two.
+pkg fn format_cells(size: u64, i: u64) -> (u64, u64) noalloc {
+    let first = if i < 6 {
+        i * size + 8
+    } else if i < 8 {
+        (i + 1) * size + 8
+    } else if i == 8 {
+        8 * size + 7
+    } else {
+        8 * size + 14 - i
+    }
+    let second = if i < 8 {
+        8 * size + size - 1 - i
+    } else {
+        (size - 15 + i) * size + 8
+    }
+    (first, second)
+}
+
+/// Remainder of value * 2^degree by the generator, over GF(2).
+fn bch(value: u64, degree: u64, generator: u64) -> u64 noalloc {
+    let mut rest = value << degree
+    let mut bit: u64 = 63
+    while bit >= degree {
+        if (rest >> bit) & 1 == 1 {
+            rest ^= generator << (bit - degree)
+        }
+        bit -= 1
+    }
+    rest
+}
+
+pkg fn version_word(version: u64) -> u64 noalloc {
+    (version << 12) | bch(version, 12, 0x1f25)
+}
+
+pkg fn format_word(level: Level, mask: u8) -> u64 noalloc {
+    let code: u64 = match level {
+        L => 1,
+        M => 0,
+        Q => 3,
+        H => 2,
+    }
+    let value = (code << 3) | int.widen(mask)
+    ((value << 10) | bch(value, 10, 0x537)) ^ 0x5412
+}
+
+pkg fn write_format(mut modules: Bytes, size: u64, word: u64) {
+    for i in 0u64 .. 15 {
+        let (first, second) = format_cells(size, i)
+        let tone: u8 = int.truncate((word >> i) & 1)
+        modules[first] = tone
+        modules[second] = tone
+    }
+}
+
+/// Data cells in stream order: two-module columns from the right, alternately
+/// upwards and downwards, passing over the vertical timing pattern.
+pkg fn data_path(cells: Bytes, size: u64) -> List[u32] {
+    let mut out: List[u32] = list.with_capacity(size * size)
+    let mut right = size - 1
+    let mut upwards = true
+    loop {
+        for k in 0u64 .. size {
+            let y = if upwards {
+                size - 1 - k
+            } else {
+                k
+            }
+            for x in [right, right - 1] {
+                if cells[y * size + x] == DATA {
+                    list.push(mut out, int.narrow(y * size + x))
+                }
+            }
+        }
+        if right < 3 {
+            break
+        }
+        right -= if right == 8 {
+            3
+        } else {
+            2
+        }
+        upwards = !upwards
+    }
+    out
+}
+
+/// Whether data mask `mask` inverts row i, column j (ISO/IEC 18004 table 10).
+fn masked(mask: u8, i: u64, j: u64) -> bool noalloc {
+    let product = i * j
+    0
+        == match mask {
+            0 => (i + j) % 2,
+            1 => i % 2,
+            2 => j % 3,
+            3 => (i + j) % 3,
+            4 => (i / 2 + j / 3) % 2,
+            5 => product % 2 + product % 3,
+            6 => (product % 2 + product % 3) % 2,
+            _ => ((i + j) % 2 + product % 3) % 2,
+        }
+}
+
+pkg fn apply_mask(mut modules: Bytes, path: List[u32], size: u64, mask: u8) {
+    for cell in path {
+        let at: u64 = int.widen(cell)
+        if masked(mask, at / size, at % size) {
+            modules[at] ^= 1
+        }
+    }
+}
+
+/// Penalty points of ISO/IEC 18004 section 7.8.3. The quiet zone counts as light
+/// where the finder-like pattern needs a light area beside it.
+pkg fn penalty(modules: Bytes, size: u64) -> u64 {
+    let mut score: u64 = 0
+    for line in 0 .. size {
+        score += line_penalty(modules, line * size, 1, size)
+        score += line_penalty(modules, line, size, size)
+    }
+    let mut dark: u64 = 0
+    for y in 0 .. size {
+        for x in 0 .. size {
+            let at = y * size + x
+            let tone = modules[at]
+            dark += int.widen(tone)
+            if x + 1 < size
+                && y + 1 < size
+                && modules[at + 1] == tone
+                && modules[at + size] == tone
+                && modules[at + size + 1] == tone {
+                score += 3
+            }
+        }
+    }
+    let total = size * size
+    score + 10 * (apart(20 * dark, 10 * total) / total)
+}
+
+fn line_penalty(modules: Bytes, start: u64, step: u64, size: u64) -> u64 noalloc {
+    let mut score: u64 = 0
+    let mut run: u64 = 0
+    let mut last: u8 = 2
+    // The latest 15 modules: 4 before a finder-like pattern, its 7, 4 after.
+    let mut recent: u64 = 0
+    for i in 0 .. size + 4 {
+        let tone = if i < size {
+            modules[start + i * step]
+        } else {
+            LIGHT
+        }
+        recent = ((recent << 1) | int.widen(tone)) & 0x7fff
+        if (recent >> 4) & 0x7f == 0b1011101 && (recent >> 11 == 0 || recent & 15 == 0) {
+            score += 40
+        }
+        if i >= size {
+            continue
+        }
+        run = if tone == last {
+            run + 1
+        } else {
+            1
+        }
+        last = tone
+        if run == 5 {
+            score += 3
+        } else if run > 5 {
+            score += 1
+        }
+    }
+    score
+}
+
+type Field {
+    exp: Inline[u8, 512],
+    log: Inline[u8, 256]
+}
+
+/// GF(256) modulo x^8 + x^4 + x^3 + x^2 + 1, generated by 2.
+const FIELD: Field = field()
+
+fn field() -> Field noalloc {
+    let mut exp: Inline[u8, 512] = [0; 512]
+    let mut log: Inline[u8, 256] = [0; 256]
+    let mut value: u64 = 1
+    for i in 0u64 .. 510 {
+        exp[i] = int.truncate(value)
+        if i < 255 {
+            log[value] = int.truncate(i)
+        }
+        value <<= 1
+        if value > 255 {
+            value ^= 0x11d
+        }
+    }
+    Field(exp: exp, log: log)
+}
+
+/// 2 to the power n, for n below 510.
+pkg fn power(n: u64) -> u8 noalloc {
+    FIELD.exp[n]
+}
+
+pkg fn logarithm(x: u8) -> u64 noalloc {
+    int.widen(FIELD.log[x])
+}
+
+pkg fn multiply(a: u8, b: u8) -> u8 noalloc {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    power(logarithm(a) + logarithm(b))
+}
+
+/// Reed-Solomon check codewords: the remainder by the product of (x - 2^i) for i below n.
+pkg fn checks(data: Bytes, n: u64) -> Bytes {
+    // Coefficients below the leading 1, highest degree first.
+    let mut generator = list.filled(n, 0u8)
+    generator[n - 1] = 1
+    for root in 0 .. n {
+        for i in 0 .. n {
+            let carried = if i + 1 < n {
+                generator[i + 1]
+            } else {
+                0
+            }
+            generator[i] = multiply(generator[i], power(root)) ^ carried
+        }
+    }
+    let mut rest = list.filled(n, 0u8)
+    for word in data {
+        let lead = word ^ rest[0]
+        for i in 0 .. n {
+            let carried = if i + 1 < n {
+                rest[i + 1]
+            } else {
+                0
+            }
+            rest[i] = multiply(generator[i], lead) ^ carried
+        }
+    }
+    rest
+}
+
+/// Start of a block's data. The last blocks hold one codeword more.
+pkg fn block_start(data: u64, blocks: u64, block: u64) -> u64 noalloc {
+    let short = blocks - data % blocks
+    block * (data / blocks)
+        + if block > short {
+            block - short
+        } else {
+            0
+        }
+}
+
+fn interleave(data: Bytes, version: u64, level: Level) -> Bytes {
+    let blocks = block_count(version, level)
+    let n = check_codewords(version, level)
+    let count = list.len(data)
+    let mut out: Bytes = list.with_capacity(total_codewords(version))
+    for i in 0 .. count / blocks + 1 {
+        for b in 0 .. blocks {
+            let at = block_start(count, blocks, b) + i
+            if at < block_start(count, blocks, b + 1) {
+                list.push(mut out, data[at])
+            }
+        }
+    }
+    let mut parity: Bytes = list.with_capacity(blocks * n)
+    for b in 0 .. blocks {
+        let lo = block_start(count, blocks, b)
+        let hi = block_start(count, blocks, b + 1)
+        list.append(mut parity, checks(list.slice(data, lo, hi), n))
+    }
+    for i in 0 .. n {
+        for b in 0 .. blocks {
+            list.push(mut out, parity[b * n + i])
+        }
+    }
+    out
+}
