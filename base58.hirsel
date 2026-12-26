@@ -8,9 +8,7 @@ const BASE58_5: u64 = 656356768
 
 const BASE58_10: u64 = 430804206899405824
 
-const BASE58_10_NORM: u64 = 13785734620780986368
-
-const BASE58_10_RECIP: u64 = 6236914525665173804
+const TWO_POW_120_DIV_BASE58_10: u64 = 3085457324921840677
 
 const POW58: Inline[
     u64,
@@ -223,189 +221,80 @@ fn emit_limbs_to_string(
     result.unwrap(string.from_utf8(take out))
 }
 
-fn encode_small(data: Bytes, zeros: u64, n: u64, lut: Inline[u8, 58]) -> String {
-    let mut limbs: Inline[u64, 24] = [0; 24]
-    let mut limb_len = 0u64
+fn leading_bytes(data: Bytes, zeros: u64, count: u64) -> (u64, u64) noalloc {
     let mut pos = zeros
-    while pos + 8 <= n {
-        let mut carry: u64 = list.word_be(data, pos)
-        for i in 0u64 .. limb_len {
-            let hi = limbs[i]
-            let u1 = (hi << 5) | (carry >> 59)
-            let u0 = carry << 5
-            let (prod_hi, prod_lo) = int.mul_wide(BASE58_10_RECIP, u1)
-            let q0 = int.wrapping_add(prod_lo, u0)
-            let c: u64 = if q0 < prod_lo {
-                1u64
-            } else {
-                0u64
-            }
-            let q1_0 = int.wrapping_add(int.wrapping_add(int.wrapping_add(prod_hi, u1), c), 1u64)
-            let r0 = int.wrapping_sub(u0, int.wrapping_mul(q1_0, BASE58_10_NORM))
-            let b1: u64 = if r0 > q0 {
-                1u64
-            } else {
-                0u64
-            }
-            let m1 = int.wrapping_sub(0u64, b1)
-            let q1_1 = int.wrapping_sub(q1_0, b1)
-            let r1 = int.wrapping_add(r0, BASE58_10_NORM & m1)
-            let b2: u64 = if r1 >= BASE58_10_NORM {
-                1u64
-            } else {
-                0u64
-            }
-            let m2 = int.wrapping_sub(0u64, b2)
-            carry = int.wrapping_add(q1_1, b2)
-            limbs[i] = int.wrapping_sub(r1, BASE58_10_NORM & m2) >> 5
-        }
-        while carry != 0 {
-            let q = carry / BASE58_10
-            limbs[limb_len] = carry - q * BASE58_10
-            limb_len += 1
-            carry = q
-        }
-        pos += 8
+    let first = (count - 1) % 7 + 1
+    let mut head = 0u64
+    while pos < zeros + first {
+        head = (head << 8) | int.widen(data[pos])
+        pos += 1
     }
-    if pos < n {
-        let rem = n - pos
-        let mut carry = 0u64
-        while pos < n {
-            carry = (carry << 8) | int.widen(data[pos])
-            pos += 1
-        }
-        let shift = rem * 8
-        let inv_shift = 64 - shift
+    (pos, head)
+}
+
+// For B = 58^10, rounding 2^120/B down loses less than x/2^64 in the
+// quotient. Even with carry < 2^56, the remainder is below 2B, so its
+// low word is exact and one subtraction suffices.
+fn encode_small(data: Bytes, zeros: u64, n: u64, lut: Inline[u8, 58]) -> String {
+    let count = n - zeros
+    let mut limbs: Inline[u64, 24] = [0; 24]
+    let mut limb_len = 1u64
+    let (start, head) = leading_bytes(data, zeros, count)
+    let mut pos = start
+    limbs[0] = head
+    while pos < n {
+        let mut carry: u64 = list.word_be(data, pos - 1) & 0x00ffffffffffffff
         for i in 0u64 .. limb_len {
             let x = limbs[i]
-            let hi = x >> inv_shift
-            let lo = (x << shift) | carry
-            let u1 = (hi << 5) | (lo >> 59)
-            let u0 = lo << 5
-            let (prod_hi, prod_lo) = int.mul_wide(BASE58_10_RECIP, u1)
-            let q0 = int.wrapping_add(prod_lo, u0)
-            let c: u64 = if q0 < prod_lo {
+            let (q, _) = int.mul_wide(x, TWO_POW_120_DIV_BASE58_10)
+            let r = int.wrapping_sub(x << 56, int.wrapping_mul(q, BASE58_10))
+            let sum = int.wrapping_add(r, carry)
+            let extra = if sum >= BASE58_10 {
                 1u64
             } else {
                 0u64
             }
-            let q1_0 = int.wrapping_add(int.wrapping_add(int.wrapping_add(prod_hi, u1), c), 1u64)
-            let r0 = int.wrapping_sub(u0, int.wrapping_mul(q1_0, BASE58_10_NORM))
-            let b1: u64 = if r0 > q0 {
-                1u64
-            } else {
-                0u64
-            }
-            let m1 = int.wrapping_sub(0u64, b1)
-            let q1_1 = int.wrapping_sub(q1_0, b1)
-            let r1 = int.wrapping_add(r0, BASE58_10_NORM & m1)
-            let b2: u64 = if r1 >= BASE58_10_NORM {
-                1u64
-            } else {
-                0u64
-            }
-            let m2 = int.wrapping_sub(0u64, b2)
-            carry = int.wrapping_add(q1_1, b2)
-            limbs[i] = int.wrapping_sub(r1, BASE58_10_NORM & m2) >> 5
+            let digit = int.wrapping_sub(sum, BASE58_10 & int.wrapping_sub(0u64, extra))
+            limbs[i] = digit
+            carry = int.wrapping_add(q, extra)
         }
         if carry != 0 {
             limbs[limb_len] = carry
             limb_len += 1
         }
+        pos += 7
     }
     emit_limbs_to_string(inline.as_list(limbs), limb_len, zeros, lut)
 }
 
 fn encode_large(data: Bytes, zeros: u64, n: u64, lut: Inline[u8, 58]) -> String {
-    let rem_bytes = n - zeros
-    let mut limbs: List[u64] = list.with_capacity((rem_bytes * 138) / 1000 + 4)
-    let mut pos = zeros
-    while pos + 8 <= n {
-        let mut carry: u64 = list.word_be(data, pos)
-        for i in 0u64 .. list.len(limbs) {
-            let hi = limbs[i]
-            let u1 = (hi << 5) | (carry >> 59)
-            let u0 = carry << 5
-            let (prod_hi, prod_lo) = int.mul_wide(BASE58_10_RECIP, u1)
-            let q0 = int.wrapping_add(prod_lo, u0)
-            let c: u64 = if q0 < prod_lo {
-                1u64
-            } else {
-                0u64
-            }
-            let q1_0 = int.wrapping_add(int.wrapping_add(int.wrapping_add(prod_hi, u1), c), 1u64)
-            let r0 = int.wrapping_sub(u0, int.wrapping_mul(q1_0, BASE58_10_NORM))
-            let b1: u64 = if r0 > q0 {
-                1u64
-            } else {
-                0u64
-            }
-            let m1 = int.wrapping_sub(0u64, b1)
-            let q1_1 = int.wrapping_sub(q1_0, b1)
-            let r1 = int.wrapping_add(r0, BASE58_10_NORM & m1)
-            let b2: u64 = if r1 >= BASE58_10_NORM {
-                1u64
-            } else {
-                0u64
-            }
-            let m2 = int.wrapping_sub(0u64, b2)
-            carry = int.wrapping_add(q1_1, b2)
-            limbs[i] = int.wrapping_sub(r1, BASE58_10_NORM & m2) >> 5
-        }
-        while carry != 0 {
-            let q = carry / BASE58_10
-            list.push(mut limbs, carry - q * BASE58_10)
-            carry = q
-        }
-        pos += 8
-    }
-    if pos < n {
-        let rem = n - pos
-        let mut carry = 0u64
-        while pos < n {
-            carry = (carry << 8) | int.widen(data[pos])
-            pos += 1
-        }
-        let shift = rem * 8
-        let inv_shift = 64 - shift
+    let count = n - zeros
+    let mut limbs: List[u64] = list.with_capacity(count / 7 + 1)
+    let (start, head) = leading_bytes(data, zeros, count)
+    let mut pos = start
+    list.push(mut limbs, head)
+    while pos < n {
+        let mut carry: u64 = list.word_be(data, pos - 1) & 0x00ffffffffffffff
         for i in 0u64 .. list.len(limbs) {
             let x = limbs[i]
-            let hi = x >> inv_shift
-            let lo = (x << shift) | carry
-            let u1 = (hi << 5) | (lo >> 59)
-            let u0 = lo << 5
-            let (prod_hi, prod_lo) = int.mul_wide(BASE58_10_RECIP, u1)
-            let q0 = int.wrapping_add(prod_lo, u0)
-            let c: u64 = if q0 < prod_lo {
+            let (q, _) = int.mul_wide(x, TWO_POW_120_DIV_BASE58_10)
+            let r = int.wrapping_sub(x << 56, int.wrapping_mul(q, BASE58_10))
+            let sum = int.wrapping_add(r, carry)
+            let extra = if sum >= BASE58_10 {
                 1u64
             } else {
                 0u64
             }
-            let q1_0 = int.wrapping_add(int.wrapping_add(int.wrapping_add(prod_hi, u1), c), 1u64)
-            let r0 = int.wrapping_sub(u0, int.wrapping_mul(q1_0, BASE58_10_NORM))
-            let b1: u64 = if r0 > q0 {
-                1u64
-            } else {
-                0u64
-            }
-            let m1 = int.wrapping_sub(0u64, b1)
-            let q1_1 = int.wrapping_sub(q1_0, b1)
-            let r1 = int.wrapping_add(r0, BASE58_10_NORM & m1)
-            let b2: u64 = if r1 >= BASE58_10_NORM {
-                1u64
-            } else {
-                0u64
-            }
-            let m2 = int.wrapping_sub(0u64, b2)
-            carry = int.wrapping_add(q1_1, b2)
-            limbs[i] = int.wrapping_sub(r1, BASE58_10_NORM & m2) >> 5
+            let digit = int.wrapping_sub(sum, BASE58_10 & int.wrapping_sub(0u64, extra))
+            limbs[i] = digit
+            carry = int.wrapping_add(q, extra)
         }
         if carry != 0 {
             list.push(mut limbs, carry)
         }
+        pos += 7
     }
-    let limb_len = list.len(limbs)
-    emit_limbs_to_string(limbs, limb_len, zeros, lut)
+    emit_limbs_to_string(limbs, list.len(limbs), zeros, lut)
 }
 
 pub fn encode(data: Bytes, kind: Alphabet) -> String {
@@ -437,12 +326,13 @@ fn emit_limbs_to_bytes(limbs: List[u64], limb_len: u64, zeros: u64) -> Bytes {
     let out_len = zeros + (limb_len - 1) * 8 + top_bytes
     let mut out: Bytes = list.with_capacity(out_len)
     list.fill(mut out, out_len, 0)
-    let mut dst = zeros
-    let mut k = top_bytes
-    while k > 0 {
-        k -= 1
-        out[dst] = int.truncate(top >> (k * 8))
-        dst += 1
+    let mut dst = zeros + top_bytes
+    if top_bytes == 8 {
+        list.set_word_be(mut out, zeros, top)
+    } else {
+        for k in 0u64 .. top_bytes {
+            out[dst - 1 - k] = int.truncate(top >> (k * 8))
+        }
     }
     let mut idx = limb_len - 1
     while idx > 0 {
@@ -451,6 +341,49 @@ fn emit_limbs_to_bytes(limbs: List[u64], limb_len: u64, zeros: u64) -> Bytes {
         dst += 8
     }
     take out
+}
+
+fn read_ten(raw: Bytes, pos: u64, lut: Inline[u8, 256]) -> Option[u64] noalloc {
+    let d0 = lut[raw[pos]]
+    let d1 = lut[raw[pos + 1]]
+    let d2 = lut[raw[pos + 2]]
+    let d3 = lut[raw[pos + 3]]
+    let d4 = lut[raw[pos + 4]]
+    let d5 = lut[raw[pos + 5]]
+    let d6 = lut[raw[pos + 6]]
+    let d7 = lut[raw[pos + 7]]
+    let d8 = lut[raw[pos + 8]]
+    let d9 = lut[raw[pos + 9]]
+    if ((d0 | d1 | d2 | d3 | d4) | (d5 | d6 | d7 | d8 | d9)) >= 64 {
+        return None
+    }
+    let hi5: u64 = (
+        ((int.widen(d0) * 58 + int.widen(d1)) * 58 + int.widen(d2)) * 58 + int.widen(d3)
+    )
+        * 58
+        + int.widen(d4)
+    let lo5: u64 = (
+        ((int.widen(d5) * 58 + int.widen(d6)) * 58 + int.widen(d7)) * 58 + int.widen(d8)
+    )
+        * 58
+        + int.widen(d9)
+    Some(hi5 * BASE58_5 + lo5)
+}
+
+fn append_ten(x: u64, carry: u64) -> (u64, u64) noalloc {
+    let (hi, lo) = int.mul_wide(x, BASE58_10)
+    let sum = int.wrapping_add(lo, carry)
+    (
+        sum,
+        int.wrapping_add(
+            hi,
+            if sum < lo {
+                1u64
+            } else {
+                0u64
+            },
+        ),
+    )
 }
 
 fn decode_small(raw: Bytes, zeros: u64, n: u64, lut: Inline[u8, 256]) -> Result[Bytes, Error] {
@@ -535,83 +468,75 @@ fn decode_small(raw: Bytes, zeros: u64, n: u64, lut: Inline[u8, 256]) -> Result[
 }
 
 fn decode_large(raw: Bytes, zeros: u64, n: u64, lut: Inline[u8, 256]) -> Result[Bytes, Error] {
-    let rem_chars = n - zeros
-    let mut limbs: List[u64] = list.with_capacity((rem_chars * 74) / 800 + 4)
+    let count = n - zeros
+    let mut limbs: List[u64] = list.with_capacity(count / 10 + 2)
     let mut pos = zeros
-    while pos + 10 <= n {
-        let d0 = lut[raw[pos]]
-        let d1 = lut[raw[pos + 1]]
-        let d2 = lut[raw[pos + 2]]
-        let d3 = lut[raw[pos + 3]]
-        let d4 = lut[raw[pos + 4]]
-        let d5 = lut[raw[pos + 5]]
-        let d6 = lut[raw[pos + 6]]
-        let d7 = lut[raw[pos + 7]]
-        let d8 = lut[raw[pos + 8]]
-        let d9 = lut[raw[pos + 9]]
-        if ((d0 | d1 | d2 | d3 | d4) | (d5 | d6 | d7 | d8 | d9)) >= 64 {
+    let first = count % 10
+    let mut head = 0u64
+    while pos < zeros + first {
+        let d = lut[raw[pos]]
+        if d >= 64 {
             return Error(InvalidDigit())
         }
-        let hi5: u64 = (
-            ((int.widen(d0) * 58 + int.widen(d1)) * 58 + int.widen(d2)) * 58 + int.widen(d3)
-        )
-            * 58
-            + int.widen(d4)
-        let lo5: u64 = (
-            ((int.widen(d5) * 58 + int.widen(d6)) * 58 + int.widen(d7)) * 58 + int.widen(d8)
-        )
-            * 58
-            + int.widen(d9)
-        let mut carry = hi5 * BASE58_5 + lo5
-        for i in 0u64 .. list.len(limbs) {
-            let (hi, lo) = int.mul_wide(limbs[i], BASE58_10)
-            let sum = int.wrapping_add(lo, carry)
-            limbs[i] = sum
-            carry = int.wrapping_add(
-                hi,
-                if sum < lo {
-                    1u64
-                } else {
-                    0u64
-                },
-            )
+        head = head * 58 + int.widen(d)
+        pos += 1
+    }
+    if (n - pos) % 20 != 0 {
+        let Some(d) = read_ten(raw, pos, lut) else {
+            return Error(InvalidDigit())
         }
-        if carry != 0 {
-            list.push(mut limbs, carry)
+        let (low, top) = append_ten(head, d)
+        list.push(mut limbs, low)
+        if top != 0 {
+            list.push(mut limbs, top)
         }
         pos += 10
+    } else if head != 0 {
+        list.push(mut limbs, head)
     }
-    if pos < n {
-        let rem = n - pos
-        let mut carry = 0u64
-        while pos < n {
-            let d = lut[raw[pos]]
-            if d >= 64 {
-                return Error(InvalidDigit())
-            }
-            carry = carry * 58 + int.widen(d)
-            pos += 1
+    while pos < n {
+        let Some(a) = read_ten(raw, pos, lut) else {
+            return Error(InvalidDigit())
         }
-        let mult = POW58[rem]
+        let Some(b) = read_ten(raw, pos + 10, lut) else {
+            return Error(InvalidDigit())
+        }
+        // Fuse two successive multiplications by 58^10, carrying each independently.
+        let mut upper = a
+        let mut lower = b
         for i in 0u64 .. list.len(limbs) {
-            let (hi, lo) = int.mul_wide(limbs[i], mult)
-            let sum = int.wrapping_add(lo, carry)
-            limbs[i] = sum
-            carry = int.wrapping_add(
+            let (hi, lo) = int.mul_wide(limbs[i], BASE58_10)
+            let mid = int.wrapping_add(lo, upper)
+            upper = int.wrapping_add(
                 hi,
-                if sum < lo {
+                if mid < lo {
                     1u64
                 } else {
                     0u64
                 },
             )
+            let (hi2, lo2) = int.mul_wide(mid, BASE58_10)
+            let sum = int.wrapping_add(lo2, lower)
+            lower = int.wrapping_add(
+                hi2,
+                if sum < lo2 {
+                    1u64
+                } else {
+                    0u64
+                },
+            )
+            limbs[i] = sum
         }
-        if carry != 0 {
-            list.push(mut limbs, carry)
+        let (low, top) = append_ten(upper, lower)
+        if top != 0 || low != 0 {
+            list.push(mut limbs, low)
+            if top != 0 {
+                list.push(mut limbs, top)
+            }
         }
+        pos += 20
     }
-    let limb_len = list.len(limbs)
-    Ok(emit_limbs_to_bytes(limbs, limb_len, zeros))
+    Ok(emit_limbs_to_bytes(limbs, list.len(limbs), zeros))
 }
 
 pub fn decode(text: String, kind: Alphabet) -> Result[Bytes, Error] {

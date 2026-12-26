@@ -797,6 +797,51 @@ fn base58_differential_oracle_all_lengths_and_errors() -> Result[(), ()] {
     Ok(())
 }
 
+@test
+fn base58_large_carries_and_zero_prefixes() -> Result[(), ()] {
+    let btc = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    let flk = b"123456789abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ"
+    for n in [159u64, 160u64, 161u64, 512u64, 2048u64, 8192u64] {
+        let zeros = list.filled(n, 0u8)
+        let ones = times("1", n)
+        assert(base58.encode(zeros, base58.Bitcoin) == ones)
+        assert(base58.decode(ones, base58.Bitcoin) == Ok(take zeros))
+
+        let full = list.filled(n, 0xffu8)
+        let wire = ref_base58_encode(full, btc)
+        assert(base58.encode(full, base58.Bitcoin) == wire)
+        assert(base58.decode(wire, base58.Bitcoin) == Ok(take full))
+
+        let mut prefixed = list.filled(23, 0u8)
+        list.push(mut prefixed, 1)
+        list.append(mut prefixed, prng_bytes(9200 + n, n - 1))
+        let flickr = ref_base58_encode(prefixed, flk)
+        assert(base58.encode(prefixed, base58.Flickr) == flickr)
+        assert(base58.decode(flickr, base58.Flickr) == Ok(take prefixed))
+    }
+    Ok(())
+}
+
+@test
+fn base58_decode_group_boundaries() -> Result[(), ()] {
+    let btc = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    for n in 239u64 .. 262 {
+        let mut text = times("1", 17)
+        string.push(mut text, times("z", n))
+        let want = result.unwrap(ref_base58_decode(text, btc))
+        assert(base58.decode(text, base58.Bitcoin) == Ok(clone(want)))
+        assert(base58.encode(want, base58.Bitcoin) == text)
+    }
+    for i in [0u64, 1u64, 8u64, 9u64, 10u64, 18u64, 19u64, 20u64, 239u64, 240u64, 8191u64] {
+        let mut bad = times("2", i)
+        string.push(mut bad, "0")
+        string.push(mut bad, times("z", 8191 - i))
+        assert(base58.decode(bad, base58.Bitcoin) == Error(base58.InvalidDigit()))
+        assert(base58.decode(bad, base58.Flickr) == Error(base58.InvalidDigit()))
+    }
+    Ok(())
+}
+
 fn ref_base85_encode(data: Bytes, adobe: bool, framed: bool) -> String {
     let table =
         b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#"
