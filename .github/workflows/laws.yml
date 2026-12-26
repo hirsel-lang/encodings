@@ -23,15 +23,22 @@ jobs:
         tools/text_decode_bench
       tests: |-
         .
-      floors: '{".": 48}'
+      floors: '{".": 59}'
       required: |-
         hirsel.ai/encodings@1/laws/ascii85_partial_blocks_frames_and_zeroes
         hirsel.ai/encodings@1/laws/ascii85_rejects_ambiguous_tails_and_overflow
+        hirsel.ai/encodings@1/laws/base32_differential_oracle_all_lengths_and_errors
         hirsel.ai/encodings@1/laws/base32_rejects_bad_quantum_lengths_and_nonzero_tail_bits
+        hirsel.ai/encodings@1/laws/base58_decode_group_boundaries
+        hirsel.ai/encodings@1/laws/base58_differential_oracle_all_lengths_and_errors
+        hirsel.ai/encodings@1/laws/base58_large_carries_and_zero_prefixes
         hirsel.ai/encodings@1/laws/base58_long_power
         hirsel.ai/encodings@1/laws/base58check_addresses_and_leading_zeroes
         hirsel.ai/encodings@1/laws/base58check_rejects_changes_to_payload_or_checksum
+        hirsel.ai/encodings@1/laws/base85_differential_oracle_all_lengths_and_errors
+        hirsel.ai/encodings@1/laws/bech32_length_matches_checked_addition
         hirsel.ai/encodings@1/laws/bech32_long_data
+        hirsel.ai/encodings@1/laws/bech32_wire_digit_oracle_all_bytes
         hirsel.ai/encodings@1/laws/bip0173_decoder_refuses_up_to_four_substitutions
         hirsel.ai/encodings@1/laws/bip0173_detects_every_error_in_four_characters
         hirsel.ai/encodings@1/laws/bip0173_wire_vectors
@@ -46,8 +53,11 @@ jobs:
         hirsel.ai/encodings@1/laws/every_base32_and_base85_symbol
         hirsel.ai/encodings@1/laws/lengths_case_hrp_and_checksum_selection
         hirsel.ai/encodings@1/laws/long_inputs_repeat_their_block_vectors
+        hirsel.ai/encodings@1/laws/punycode_flat_oracle_across_both_thresholds
         hirsel.ai/encodings@1/laws/punycode_invalid_deltas_digits_and_scalars
         hirsel.ai/encodings@1/laws/punycode_long_text
+        hirsel.ai/encodings@1/laws/punycode_rejects_bad_deltas_after_large_prefixes
+        hirsel.ai/encodings@1/laws/punycode_reverse_ranks_match_flat_insertion
         hirsel.ai/encodings@1/laws/qr_bit_stream_refusals
         hirsel.ai/encodings@1/laws/qr_capacities_and_smallest_version
         hirsel.ai/encodings@1/laws/qr_composites_alpha_over_white
@@ -67,6 +77,7 @@ jobs:
         hirsel.ai/encodings@1/laws/text_cpython_incremental_errors_and_bad_bom
         hirsel.ai/encodings@1/laws/text_cpython_incremental_partial_and_double_bom
         hirsel.ai/encodings@1/laws/text_decoder_refuses_calls_after_finish_or_error
+        hirsel.ai/encodings@1/laws/text_differential_oracle_all_encodings_and_lengths
         hirsel.ai/encodings@1/laws/text_streaming_chunk_independence_all_encodings
         hirsel.ai/encodings@1/laws/text_utf16_and_utf32_surrogates_and_truncation
         hirsel.ai/encodings@1/laws/text_utf8_exact_error_positions_and_surrogates
