@@ -349,24 +349,31 @@ fn ace(label: String) -> bool {
         && b[3] == b'-'
 }
 
+const LDH_LO: u64 = 0x03ff200000000000
+
+const LDH_HI: u64 = 0x07fffffe07fffffe
+
 fn validate(label: String) -> Result[bool, Error] {
-    if label == "" || string.starts_with(label, "-") || string.ends_with(label, "-") {
+    let raw = string.as_bytes(label)
+    let n = list.len(raw)
+    if n == 0 || raw[0] == b'-' || raw[n - 1] == b'-' {
         return Error(InvalidLabel)
     }
-    let mut ascii = true
-    for b in string.as_bytes(label) {
-        if b >= 128 {
-            ascii = false
-        } else if !(
-            b == b'-'
-                || (b >= b'0' && b <= b'9')
-                || (b >= b'A' && b <= b'Z')
-                || (b >= b'a' && b <= b'z')
-        ) {
-            return Error(InvalidLabel)
+    let mut high: u8 = 0
+    for b in raw {
+        high |= b
+        if b < 128 {
+            let mask = if b < 64 {
+                LDH_LO
+            } else {
+                LDH_HI
+            }
+            if (mask >> int.widen(b & 63)) & 1 == 0 {
+                return Error(InvalidLabel)
+            }
         }
     }
-    Ok(ascii)
+    Ok(high < 128)
 }
 
 /// Adds xn-- only for non-ASCII labels. The caller supplies any IDNA mapping and policy.
@@ -381,9 +388,27 @@ pub fn encode_domain_label(label: String) -> Result[String, Error] {
         }
         return Ok(clone(label))
     }
-    let mut out = string.new()
-    string.push(mut out, "xn--")
-    string.push(mut out, encode(label)?)
+    let mut points: List[u64] = list.with_capacity(string.byte_len(label))
+    let mut buf: Bytes = list.with_capacity(63)
+    list.append(mut buf, b"xn--")
+    let mut at = 0u64
+    while let Some((c, after)) = string.next_scalar(label, at) {
+        let cp: u64 = int.widen(char.to_u32(c))
+        list.push(mut points, cp)
+        if cp < 128 {
+            list.push(mut buf, int.narrow(cp))
+        }
+        at = after
+    }
+    let basic = list.len(buf) - 4
+    if basic > 0 {
+        list.push(mut buf, b'-')
+    }
+    let out = if list.len(points) - basic > 32 && needs_index(points) {
+        encode_indexed(mut points, take buf, basic)?
+    } else {
+        encode_flat(points, take buf, basic)?
+    }
     if string.byte_len(out) > 63 {
         return Error(InvalidLabel)
     }
