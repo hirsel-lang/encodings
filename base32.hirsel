@@ -440,7 +440,9 @@ fn decode_rfc(raw: Bytes, lut: Inline[u8, 256], padding: Padding) -> Result[Byte
     match decode_blocks(raw, digits_len, lut) {
         Ok(take out) => Ok(take out),
         Error(NonCanonical) => Error(NonCanonical),
-        Error(_) => Error(classify_rfc_error(raw, lut, padding)),
+        Error(
+            InvalidDigit | InvalidLength | InvalidPadding,
+        ) => Error(classify_rfc_error(raw, lut, padding)),
     }
 }
 

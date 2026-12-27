@@ -134,7 +134,14 @@ pub fn text(decoded: Decoded) -> Result[String, Error] {
 fn conclusive(e: Error) -> bool noalloc {
     match e {
         MissingQuietZone | Unsupported(_) | Malformed => true,
-        _ => false,
+        InvalidDimensions
+            | ImageTooLarge
+            | NotFound
+            | InvalidFormat
+            | InvalidVersion
+            | Uncorrectable
+            | InvalidUtf8
+            | UnsupportedEci(..) => false,
     }
 }
 
@@ -143,7 +150,14 @@ fn stage(e: Error) -> u64 noalloc {
         NotFound => 0,
         InvalidVersion => 1,
         InvalidFormat => 2,
-        _ => 3,
+        InvalidDimensions
+            | ImageTooLarge
+            | MissingQuietZone
+            | Uncorrectable
+            | Unsupported(..)
+            | Malformed
+            | InvalidUtf8
+            | UnsupportedEci(..) => 3,
     }
 }
 
@@ -1327,7 +1341,7 @@ pkg fn correctable(version: u64, level: qr.Level) -> u64 noalloc {
     let reserved: u64 = match (version, level) {
         (1, qr.L) => 3,
         (1, qr.M) | (2, qr.L) => 2,
-        (1, _) | (3, qr.L) => 1,
+        (1, qr.Q | qr.H) | (3, qr.L) => 1,
         _ => 0,
     }
     (qr.check_codewords(version, level) - reserved) / 2

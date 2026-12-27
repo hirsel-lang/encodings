@@ -27,7 +27,7 @@ pub fn convert_bits(data: Bytes, src: u64, dst: u64, pad: bool) -> Result[Bytes,
         Ok(take out) => Ok(take out),
         Error(base32.InvalidDigit) => Error(InvalidDigit),
         Error(base32.NonCanonical) => Error(NonCanonical),
-        Error(_) => Error(InvalidLength),
+        Error(base32.InvalidLength | base32.InvalidPadding) => Error(InvalidLength),
     }
 }
 
