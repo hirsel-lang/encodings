@@ -910,8 +910,9 @@ fn far_corner(p: Plane, b: Anchor, c: Anchor) -> Option[Point] noalloc {
 
 const RINGS: Inline[f64, 5] = [0.0, -1.0, 1.0, -2.0, 2.0]
 
-/// Mismatched modules of an alignment pattern centred at module (x, y).
-fn alignment_errors(p: Plane, g: Grid, x: f64, y: f64) -> u64 noalloc {
+/// Mismatched modules of an alignment pattern centred at module (x, y). Stops at the
+/// first one over `limit`.
+fn alignment_errors(p: Plane, g: Grid, x: f64, y: f64, limit: u64) -> u64 noalloc {
     let mut errors: u64 = 0
     for dy in RINGS {
         for dx in RINGS {
@@ -919,7 +920,7 @@ fn alignment_errors(p: Plane, g: Grid, x: f64, y: f64) -> u64 noalloc {
             let expected = light < 0.5 || light > 1.5
             if dark(p, project(g, x + dx, y + dy)) != expected {
                 errors += 1
-                if errors > 4 {
+                if errors > limit {
                     return errors
                 }
             }
@@ -930,28 +931,42 @@ fn alignment_errors(p: Plane, g: Grid, x: f64, y: f64) -> u64 noalloc {
 
 /// Finds the alignment pattern expected at module (at, at), in module coordinates.
 fn align(p: Plane, g: Grid, at: f64, reach: i64) -> Option[Point] noalloc {
-    let mut best: (u64, i64) = (5, 0)
-    let mut found: (i64, i64) = (0, 0)
-    for j in -reach .. reach + 1 {
-        for i in -reach .. reach + 1 {
-            let errors = alignment_errors(p, g, at + offset(i), at + offset(j))
-            let rank = (errors, i * i + j * j)
-            if rank < best {
-                best = rank
-                found = (i, j)
+    // Fewest errors, then nearest, then topmost, then leftmost. A ring d steps out is at
+    // least d away, so the search ends where no ring can improve on a perfect match.
+    let mut best: (u64, i64, i64, i64) = (5, 0, 0, 0)
+    for d in 0 .. reach + 1 {
+        if best.0 == 0 && d * d > best.1 {
+            break
+        }
+        for j in -d .. d + 1 {
+            let step = if j == -d || j == d {
+                1
+            } else {
+                2 * d
+            }
+            let mut i = -d
+            while i <= d {
+                let limit = order.min(best.0, 4)
+                let errors = alignment_errors(p, g, at + offset(i), at + offset(j), limit)
+                let rank = (errors, i * i + j * j, j, i)
+                if errors <= limit && rank < best {
+                    best = rank
+                }
+                i += order.max(step, 1)
             }
         }
     }
     if best.0 > 4 {
         return None
     }
+    let found = (best.3, best.2)
     // Centre on the plateau of equally good positions.
     let mut n: f64 = 0.0
     let mut x: f64 = 0.0
     let mut y: f64 = 0.0
     for j in found.1 - 4 .. found.1 + 5 {
         for i in found.0 - 4 .. found.0 + 5 {
-            if alignment_errors(p, g, at + offset(i), at + offset(j)) <= best.0 {
+            if alignment_errors(p, g, at + offset(i), at + offset(j), best.0) <= best.0 {
                 n += 1.0
                 x += offset(i)
                 y += offset(j)
@@ -1001,6 +1016,25 @@ fn centre(x: u64) -> f64 noalloc {
 }
 
 const THIRDS: Inline[f64, 3] = [-0.25, 0.0, 0.25]
+
+/// Whether most of nine points of the module at (x, y) are dark.
+fn dark_module(p: Plane, g: Grid, x: f64, y: f64) -> bool noalloc {
+    let mut dark_votes: u64 = 0
+    let mut light_votes: u64 = 0
+    for dy in THIRDS {
+        for dx in THIRDS {
+            if dark(p, project(g, x + dx, y + dy)) {
+                dark_votes += 1
+            } else {
+                light_votes += 1
+            }
+            if dark_votes > 4 || light_votes > 4 {
+                return dark_votes > 4
+            }
+        }
+    }
+    false
+}
 
 /// Dark and in-image votes among nine points of the module at (x, y).
 fn votes(p: Plane, g: Grid, x: f64, y: f64) -> (u64, u64) noalloc {
@@ -1181,10 +1215,9 @@ fn locate(p: Plane, found: Corners) -> Result[Decoded, Error] {
         let mut modules: Bytes = list.with_capacity(size * size)
         for y in 0 .. size {
             for x in 0 .. size {
-                let (dark_votes, _) = votes(p, best.grid, centre(x), centre(y))
                 list.push(
                     mut modules,
-                    if dark_votes > 4 {
+                    if dark_module(p, best.grid, centre(x), centre(y)) {
                         qr.DARK
                     } else {
                         qr.LIGHT
