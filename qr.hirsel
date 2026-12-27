@@ -254,45 +254,116 @@ fn write_payload(mut sink: BitSink, data: Bytes, mode: Mode) {
 /// Builds the symbol for exactly `data_codewords(version, level)` codewords.
 pkg fn assemble(data: Bytes, version: u64, level: Level) -> Symbol {
     let size = side(version)
-    let cells = template(version)
+    let words = (size + 63) / 64
+    let mut cells = template(version)
+    let open_rows = pack(cells, size, words, true)
     let path = data_path(cells, size)
     let stream = interleave(data, version, level)
-    let mut modules: Bytes = list.with_capacity(size * size)
-    for cell in cells {
-        list.push(
-            mut modules,
-            if cell == DARK {
-                DARK
-            } else {
-                LIGHT
-            },
-        )
-    }
     for i in 0u64 .. 8 * list.len(stream) {
-        modules[path[i]] = (stream[i / 8] >> int.truncate(7 - i % 8)) & 1
+        cells[path[i]] = (stream[i / 8] >> int.truncate(7 - i % 8)) & 1
     }
+    let rows = pack(cells, size, words, false)
+    let open_columns = turn(open_rows, size, words)
+    let columns = turn(rows, size, words)
+    let mut across = clone(rows)
+    let mut down = clone(columns)
+    let mut kept = clone(rows)
     let mut best: u8 = 0
     let mut lowest = 0xffffffffffffffffu64
     for mask in 0u8 .. 8 {
-        apply_mask(mut modules, path, size, mask)
-        write_format(mut modules, size, format_word(level, mask))
-        let score = penalty(modules, size)
+        mask_lines(mut across, rows, open_rows, words, mask, false)
+        mask_lines(mut down, columns, open_columns, words, mask, true)
+        let word = format_word(level, mask)
+        for i in 0u64 .. 15 {
+            let tone = (word >> i) & 1
+            let (first, second) = format_cells(size, i)
+            for at in [first, second] {
+                let (y, x) = (at / size, at % size)
+                across[(y + 4) * words + x / 64] |= tone << (x % 64)
+                down[(x + 4) * words + y / 64] |= tone << (y % 64)
+            }
+        }
+        let score = line_penalty(across, size, words)
+            + line_penalty(down, size, words)
+            + area_penalty(across, size, words)
         if score < lowest {
             lowest = score
             best = mask
+            list.copy_from_slice(mut kept, 0, across)
         }
-        // The mask is its own inverse.
-        apply_mask(mut modules, path, size, mask)
     }
-    apply_mask(mut modules, path, size, best)
-    write_format(mut modules, size, format_word(level, best))
     let width = size + 2 * QUIET_ZONE
     let mut framed = list.filled(width * width, LIGHT)
     for y in 0u64 .. size {
-        let row = list.slice(modules, y * size, (y + 1) * size)
-        list.copy_from_slice(mut framed, (y + QUIET_ZONE) * width + QUIET_ZONE, row)
+        for part in 0u64 .. (size + 7) / 8 {
+            let octet = (kept[(y + 4) * words + part / 8] >> (8 * (part % 8))) & 255
+            let spread = int.wrapping_mul(octet, 0x0101010101010101) & 0x8040201008040201
+            let tones = ((spread + 0x7f7f7f7f7f7f7f7f) >> 7) & 0x0101010101010101
+            // The last part of a row runs into light cells that no row before it wrote.
+            list.set_word_le(mut framed, (y + QUIET_ZONE) * width + QUIET_ZONE + 8 * part, tones)
+        }
     }
     Symbol(width: width, modules: take framed, version: version, level: level, mask: best)
+}
+
+/// The dark or the open cells of each row as bits, the first in the lowest. Four
+/// empty lines on either side stand for the quiet zone.
+fn pack(cells: Bytes, size: u64, words: u64, open: bool) -> List[u64] {
+    let mut out = list.filled((size + 8) * words, 0u64)
+    let rest = size % 8
+    for y in 0u64 .. size {
+        for part in 0u64 .. size / 8 + 1 {
+            let last = part == size / 8
+            let at = if last {
+                size - 8
+            } else {
+                8 * part
+            }
+            let eight: u64 = list.word_le(cells, y * size + at)
+            let chosen = if open {
+                (eight >> 1) & ~eight
+            } else {
+                eight & ~(eight >> 1)
+            }
+            let ones = chosen & 0x0101010101010101
+            let mut octet = int.wrapping_mul(ones, 0x0102040810204080) >> 56
+            if last {
+                octet >>= 8 - rest
+            }
+            out[(y + 4) * words + part / 8] |= octet << (8 * (part % 8))
+        }
+    }
+    out
+}
+
+/// Exchanges the rows and columns of packed lines.
+fn turn(lines: List[u64], size: u64, words: u64) -> List[u64] {
+    let mut out = list.filled(list.len(lines), 0u64)
+    for r in 0 .. words {
+        for c in 0 .. words {
+            let mut square: Inline[u64, 64] = [0; 64]
+            for k in 0u64 .. order.min(64, size - 64 * r) {
+                square[k] = lines[(4 + 64 * r + k) * words + c]
+            }
+            let mut half: u64 = 32
+            let mut low: u64 = 0xffffffff
+            while half != 0 {
+                let mut k: u64 = 0
+                while k < 64 {
+                    let moved = ((square[k] >> half) ^ square[k + half]) & low
+                    square[k] ^= moved << half
+                    square[k + half] ^= moved
+                    k = (k + half + 1) & ~half
+                }
+                half >>= 1
+                low ^= low << half
+            }
+            for k in 0u64 .. order.min(64, size - 64 * c) {
+                out[(4 + 64 * c + k) * words + r] = square[k]
+            }
+        }
+    }
+    out
 }
 
 pkg fn side(version: u64) -> u64 noalloc {
@@ -514,15 +585,6 @@ pkg fn format_word(level: Level, mask: u8) -> u64 noalloc {
     ((value << 10) | bch(value, 10, 0x537)) ^ 0x5412
 }
 
-pkg fn write_format(mut modules: Bytes, size: u64, word: u64) {
-    for i in 0u64 .. 15 {
-        let (first, second) = format_cells(size, i)
-        let tone: u8 = int.truncate((word >> i) & 1)
-        modules[first] = tone
-        modules[second] = tone
-    }
-}
-
 /// Data cells in stream order: two-module columns from the right, alternately
 /// upwards and downwards, passing over the vertical timing pattern.
 pkg fn data_path(cells: Bytes, size: u64) -> List[u32] {
@@ -580,65 +642,128 @@ pkg fn apply_mask(mut modules: Bytes, path: List[u32], size: u64, mask: u8) {
     }
 }
 
-/// Penalty points of ISO/IEC 18004 section 7.8.3. The quiet zone counts as light
-/// where the finder-like pattern needs a light area beside it.
-pkg fn penalty(modules: Bytes, size: u64) -> u64 {
-    let mut score: u64 = 0
-    for line in 0 .. size {
-        score += line_penalty(modules, line * size, 1, size)
-        score += line_penalty(modules, line, size, size)
+/// Masks the open cells of packed lines, which are columns if `turned`. Every mask
+/// repeats after 12 cells either way.
+fn mask_lines(
+    mut out: List[u64],
+    base: List[u64],
+    open: List[u64],
+    words: u64,
+    mask: u8,
+    turned: bool,
+) noalloc {
+    let mut flips: Inline[u64, 36] = [0; 36]
+    for line in 0u64 .. 12 {
+        let mut period: u64 = 0
+        for k in 0u64 .. 12 {
+            let (i, j) = if turned {
+                (k, line)
+            } else {
+                (line, k)
+            }
+            if masked(mask, i, j) {
+                period |= 1 << k
+            }
+        }
+        for w in 0u64 .. words {
+            let skip = 4 * w
+            let turn = ((period >> skip) | (period << (12 - skip))) & 0xfff
+            flips[3 * line + w] = int.wrapping_mul(turn, 0x1001001001001001)
+        }
     }
-    let mut dark: u64 = 0
-    for y in 0 .. size {
-        for x in 0 .. size {
-            let at = y * size + x
-            let tone = modules[at]
-            dark += int.widen(tone)
-            if x + 1 < size
-                && y + 1 < size
-                && modules[at + 1] == tone
-                && modules[at + size] == tone
-                && modules[at + size + 1] == tone {
-                score += 3
+    let lines = list.len(out) / words
+    for y in 4 .. lines - 4 {
+        for w in 0 .. words {
+            let at = y * words + w
+            out[at] = base[at] ^ (open[at] & flips[(y - 4) % 12 * 3 + w])
+        }
+    }
+}
+
+// Penalty points of ISO/IEC 18004 section 7.8.3 on packed lines. The quiet zone counts
+// as light where the finder-like pattern needs a light area beside it.
+
+/// Points for long runs and finder-like patterns that cross the lines.
+fn line_penalty(bits: List[u64], size: u64, words: u64) -> u64 noalloc {
+    let mut runs: u64 = 0
+    let mut cells: u64 = 0
+    let mut finders: u64 = 0
+    for w in 0 .. words {
+        let inside = inside_word(size, w)
+        // Bit x of `run` says that the last five lines agree at x, of `pair` the last three.
+        let (mut same, mut pair, mut earlier, mut run) = (0u64, 0u64, 0u64, 0u64)
+        for y in 4 .. size + 3 {
+            let next = ~(bits[y * words + w] ^ bits[(y + 1) * words + w]) & inside
+            let now = next & same
+            let long = now & earlier
+            cells += int.widen(int.count_ones(long))
+            runs += int.widen(int.count_ones(long & ~run))
+            same = next
+            earlier = pair
+            pair = now
+            run = long
+        }
+        for y in 0 .. size - 6 {
+            let at = y * words + w
+            let hit = bits[at + 4 * words]
+                & ~bits[at + 5 * words]
+                & bits[at + 6 * words]
+                & bits[at + 7 * words]
+                & bits[at + 8 * words]
+                & ~bits[at + 9 * words]
+                & bits[at + 10 * words]
+            if hit != 0 {
+                let before = bits[at]
+                    | bits[at + words]
+                    | bits[at + 2 * words]
+                    | bits[at + 3 * words]
+                let after = bits[at + 11 * words]
+                    | bits[at + 12 * words]
+                    | bits[at + 13 * words]
+                    | bits[at + 14 * words]
+                finders += int.widen(int.count_ones(hit & ~(before & after)))
             }
         }
     }
-    let total = size * size
-    score + 10 * (apart(20 * dark, 10 * total) / total)
+    cells + 2 * runs + 40 * finders
 }
 
-fn line_penalty(modules: Bytes, start: u64, step: u64, size: u64) -> u64 noalloc {
-    let mut score: u64 = 0
-    let mut run: u64 = 0
-    let mut last: u8 = 2
-    // The latest 15 modules: 4 before a finder-like pattern, its 7, 4 after.
-    let mut recent: u64 = 0
-    for i in 0 .. size + 4 {
-        let tone = if i < size {
-            modules[start + i * step]
-        } else {
-            LIGHT
-        }
-        recent = ((recent << 1) | int.widen(tone)) & 0x7fff
-        if (recent >> 4) & 0x7f == 0b1011101 && (recent >> 11 == 0 || recent & 15 == 0) {
-            score += 40
-        }
-        if i >= size {
-            continue
-        }
-        run = if tone == last {
-            run + 1
-        } else {
-            1
-        }
-        last = tone
-        if run == 5 {
-            score += 3
-        } else if run > 5 {
-            score += 1
+/// Points for 2 by 2 blocks of one tone and for an uneven share of dark cells.
+fn area_penalty(bits: List[u64], size: u64, words: u64) -> u64 noalloc {
+    let mut dark: u64 = 0
+    let mut blocks: u64 = 0
+    for y in 4 .. size + 4 {
+        for w in 0 .. words {
+            let at = y * words + w
+            dark += int.widen(int.count_ones(bits[at]))
+            if y == size + 3 {
+                continue
+            }
+            let both = bits[at] & bits[at + words]
+            let either = bits[at] | bits[at + words]
+            let (both_next, either_next) = if w + 1 < words {
+                (bits[at + 1] & bits[at + words + 1], bits[at + 1] | bits[at + words + 1])
+            } else {
+                (0, 0)
+            }
+            let solid = both & ((both >> 1) | (both_next << 63))
+            let clear = ~(either | (either >> 1) | (either_next << 63))
+            blocks += int.widen(int.count_ones((solid | clear) & inside_word(size - 1, w)))
         }
     }
-    score
+    let total = size * size
+    3 * blocks + 10 * (apart(20 * dark, 10 * total) / total)
+}
+
+/// Bits of word `w` that stand for the first `n` cells of a line.
+fn inside_word(n: u64, w: u64) -> u64 noalloc {
+    if n >= 64 * (w + 1) {
+        0xffffffffffffffff
+    } else if n <= 64 * w {
+        0
+    } else {
+        (1 << (n - 64 * w)) - 1
+    }
 }
 
 type Field {
@@ -682,10 +807,15 @@ pkg fn multiply(a: u8, b: u8) -> u8 noalloc {
     power(logarithm(a) + logarithm(b))
 }
 
-/// Reed-Solomon check codewords: the remainder by the product of (x - 2^i) for i below n.
-pkg fn checks(data: Bytes, n: u64) -> Bytes {
-    // Coefficients below the leading 1, highest degree first.
-    let mut generator = list.filled(n, 0u8)
+/// Products of a generator by each low and each high half of a byte, four words each,
+/// highest degree in the lowest byte. The leading 1 is left out.
+type Divisor {
+    rows: Inline[u64, 128]
+}
+
+/// Divides by the product of (x - 2^i) for i below n, which is at most 30.
+fn divisor(n: u64) -> Divisor noalloc {
+    let mut generator: Inline[u8, 32] = [0; 32]
     generator[n - 1] = 1
     for root in 0 .. n {
         for i in 0 .. n {
@@ -697,19 +827,49 @@ pkg fn checks(data: Bytes, n: u64) -> Bytes {
             generator[i] = multiply(generator[i], power(root)) ^ carried
         }
     }
-    let mut rest = list.filled(n, 0u8)
-    for word in data {
-        let lead = word ^ rest[0]
-        for i in 0 .. n {
-            let carried = if i + 1 < n {
-                rest[i + 1]
-            } else {
-                0
+    let mut rows: Inline[u64, 128] = [0; 128]
+    for w in 0u64 .. 4 {
+        let mut word: u64 = 0
+        for k in 0u64 .. 8 {
+            word |= (int.widen(generator[8 * w + k]) : u64) << (8 * k)
+        }
+        for half in 0u64 .. 2 {
+            for bit in 0u64 .. 4 {
+                let first = 1u64 << bit
+                for i in 0 .. first {
+                    rows[4 * (16 * half + first + i) + w] = rows[4 * (16 * half + i) + w] ^ word
+                }
+                let high = (word >> 7) & 0x0101010101010101
+                word = ((word & 0x7f7f7f7f7f7f7f7f) << 1) ^ (high * 0x1d)
             }
-            rest[i] = multiply(generator[i], lead) ^ carried
         }
     }
-    rest
+    Divisor(rows: rows)
+}
+
+/// Appends the n Reed-Solomon check codewords of `data`.
+fn push_checks(mut out: Bytes, d: Divisor, data: Bytes, n: u64) {
+    let (mut a, mut b, mut c, mut e) = (0u64, 0u64, 0u64, 0u64)
+    for byte in data {
+        let lead = (a & 255) ^ int.widen(byte)
+        let low = 4 * (lead & 15)
+        let high = 64 + 4 * (lead >> 4)
+        a = ((a >> 8) | (b << 56)) ^ d.rows[low] ^ d.rows[high]
+        b = ((b >> 8) | (c << 56)) ^ d.rows[low + 1] ^ d.rows[high + 1]
+        c = ((c >> 8) | (e << 56)) ^ d.rows[low + 2] ^ d.rows[high + 2]
+        e = (e >> 8) ^ d.rows[low + 3] ^ d.rows[high + 3]
+    }
+    let rest: Inline[u64, 4] = [a, b, c, e]
+    for i in 0 .. n {
+        list.push(mut out, int.truncate(rest[i / 8] >> (8 * (i % 8))))
+    }
+}
+
+/// Reed-Solomon check codewords: the remainder by the product of (x - 2^i) for i below n.
+pkg fn checks(data: Bytes, n: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(n)
+    push_checks(mut out, divisor(n), data, n)
+    out
 }
 
 /// Start of a block's data. The last blocks hold one codeword more.
@@ -737,10 +897,11 @@ fn interleave(data: Bytes, version: u64, level: Level) -> Bytes {
         }
     }
     let mut parity: Bytes = list.with_capacity(blocks * n)
+    let by = divisor(n)
     for b in 0 .. blocks {
         let lo = block_start(count, blocks, b)
         let hi = block_start(count, blocks, b + 1)
-        list.append(mut parity, checks(list.slice(data, lo, hi), n))
+        push_checks(mut parity, by, list.slice(data, lo, hi), n)
     }
     for i in 0 .. n {
         for b in 0 .. blocks {
