@@ -250,6 +250,11 @@ fn bit_conversion_validates_source_width_and_tail() -> Result[(), ()] {
     assert(result.err(bech32.convert_bits(b"\x1f\x1d", 5, 8, false)) == Some(bech32.NonCanonical))
     assert(result.err(bech32.convert_bits(b"\x00", 5, 8, false)) == Some(bech32.InvalidLength))
     assert(result.err(bech32.convert_bits(b"\x20", 5, 8, false)) == Some(bech32.InvalidDigit))
+    for i in 0u64 .. 8 {
+        let mut digits: Bytes = list.filled(8, 31)
+        digits[i] = 32
+        assert(result.err(bech32.convert_bits(digits, 5, 8, false)) == Some(bech32.InvalidDigit))
+    }
     assert(result.err(bech32.convert_bits(b"", 0, 5, true)) == Some(bech32.InvalidWidth))
     Ok(())
 }

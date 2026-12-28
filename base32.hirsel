@@ -166,17 +166,50 @@ fn crockford_decode_lut() -> Inline[u8, 256] noalloc {
     table
 }
 
+// The eight 5-bit groups of the low 40 bits, one a byte, the first in the top byte.
+fn spread(word: u64) -> u64 noalloc {
+    let halves = (word & 0xfffff) | ((word & 0xfffff00000) << 12)
+    let tens = (halves & 0x000003ff000003ff) | ((halves & 0x000ffc00000ffc00) << 6)
+    (tens & 0x001f001f001f001f) | ((tens & 0x03e003e003e003e0) << 3)
+}
+
+// The inverse of spread, for bytes below 32.
+fn gather(groups: u64) -> u64 noalloc {
+    let tens = (groups & 0x001f001f001f001f) | ((groups >> 3) & 0x03e003e003e003e0)
+    let halves = (tens & 0x000003ff000003ff) | ((tens >> 6) & 0x000ffc00000ffc00)
+    (halves & 0xfffff) | ((halves >> 12) & 0xfffff00000)
+}
+
 pkg fn regroup(data: Bytes, src: u64, dst: u64, pad: bool) -> Result[Bytes, Error] {
+    let n = list.len(data)
     let cap = if dst == 0 {
         0u64
     } else {
-        (list.len(data) * src + dst - 1) / dst
+        (n * src + dst - 1) / dst
     }
     let mut out: Bytes = list.with_capacity(cap)
+    let mut at = 0u64
+    if src == 8 && dst == 5 {
+        while n - at >= 8 {
+            list.put_word_be(mut out, spread(list.word_be::[u64](data, at) >> 24))
+            at += 5
+        }
+    } else if src == 5 && dst == 8 {
+        while n - at >= 8 {
+            let groups: u64 = list.word_be(data, at)
+            if groups & 0xe0e0e0e0e0e0e0e0 != 0 {
+                return Error(InvalidDigit)
+            }
+            let word = gather(groups)
+            list.put_word_be(mut out, int.truncate::[u64, u32](word >> 8))
+            list.push(mut out, int.truncate(word))
+            at += 8
+        }
+    }
     let mut bits = 0u64
     let mut acc = 0u64
-    for byte in data {
-        let v: u64 = int.widen(byte)
+    for i in at .. n {
+        let v: u64 = int.widen(data[i])
         if v >= (1u64 << src) {
             return Error(InvalidDigit)
         }
