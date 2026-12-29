@@ -1170,6 +1170,7 @@ fn text_differential_oracle_all_encodings_and_lengths() -> Result[(), ()] {
         1u64,
         3u64,
         4u64,
+        7u64,
         15u64,
         16u64,
         17u64,
@@ -1183,6 +1184,16 @@ fn text_differential_oracle_all_encodings_and_lengths() -> Result[(), ()] {
         let base_str = make_mixed_text(prefix_units, 0)
         for bad_unit in [0xD800u16, 0xDBFFu16, 0xDC00u16, 0xDFFFu16] {
             for le in [true, false] {
+                // Two unpaired units end the input, the first of them in an earlier block.
+                let mut ends = encode_utf16(base_str, le, false)
+                for unit in [bad_unit, 0xD800u16] {
+                    if le {
+                        list.put_word_le(mut ends, unit)
+                    } else {
+                        list.put_word_be(mut ends, unit)
+                    }
+                }
+                check_utf16_with_prefix_on_err(ends, le)
                 let mut b = encode_utf16(base_str, le, false)
                 if le {
                     list.push(mut b, int.truncate(bad_unit & 0xFF))
