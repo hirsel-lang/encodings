@@ -1,14 +1,19 @@
-//! Base conversion in base-58^10 / base-2^64 limbs. Leading zeros are counted separately.
+//! Base conversion in base-58^5 (fixed-width small paths) and base-58^10 / base-2^64 limbs.
+//! Leading zeros are counted separately.
 
 pub type Alphabet: key + send = Bitcoin | Flickr
 
 pub type Error: key + send = InvalidDigit()
+
+const BASE58_2: u32 = 3364
 
 const BASE58_5: u64 = 656356768
 
 const BASE58_10: u64 = 430804206899405824
 
 const TWO_POW_120_DIV_BASE58_10: u64 = 3085457324921840677
+
+const INVALID_TEN: u64 = 0xffffffffffffffff
 
 const POW58: Inline[
     u64,
@@ -155,6 +160,10 @@ const FLICKR_BYTES: Inline[
     b'Z',
 ]
 
+const BITCOIN_PAIR: Inline[u16, 3364] = make_pair_lut(BITCOIN_BYTES)
+
+const FLICKR_PAIR: Inline[u16, 3364] = make_pair_lut(FLICKR_BYTES)
+
 const BITCOIN_DECODE: Inline[u8, 256] = make_decode_lut(BITCOIN_BYTES)
 
 const FLICKR_DECODE: Inline[u8, 256] = make_decode_lut(FLICKR_BYTES)
@@ -167,21 +176,616 @@ fn make_decode_lut(lut: Inline[u8, 58]) -> Inline[u8, 256] noalloc {
     table
 }
 
-fn write_5_digits(mut out: Bytes, dst: u64, lut: Inline[u8, 58], x: u32) noalloc {
-    let q1 = x / 58
-    let d4 = x - q1 * 58
-    let q2 = q1 / 58
-    let d3 = q1 - q2 * 58
-    let q3 = q2 / 58
-    let d2 = q2 - q3 * 58
-    let d0 = q3 / 58
-    let d1 = q3 - d0 * 58
-    let w: u32 = int.widen(lut[int.widen(d0)])
-        | (int.widen(lut[int.widen(d1)]) << 8)
-        | (int.widen(lut[int.widen(d2)]) << 16)
-        | (int.widen(lut[int.widen(d3)]) << 24)
-    list.set_word_le(mut out, dst, w)
-    out[dst + 4] = lut[int.widen(d4)]
+fn make_pair_lut(lut: Inline[u8, 58]) -> Inline[u16, 3364] noalloc {
+    let mut table: Inline[u16, 3364] = [0; 3364]
+    for a in 0u64 .. 58 {
+        let lo: u16 = int.widen(lut[a])
+        let base = a * 58
+        for b in 0u64 .. 58 {
+            table[base + b] = lo | (int.widen(lut[b]) << 8)
+        }
+    }
+    table
+}
+
+fn put_5_digits(mut out: Bytes, lut: Inline[u8, 58], pair: Inline[u16, 3364], x: u32) {
+    let hi3 = x / BASE58_2
+    let lo2 = int.wrapping_sub(x, int.wrapping_mul(hi3, BASE58_2))
+    let d0 = hi3 / BASE58_2
+    let mid2 = int.wrapping_sub(hi3, int.wrapping_mul(d0, BASE58_2))
+    let b0: u64 = int.widen(lut[int.widen(d0)])
+    let p12: u64 = int.widen(pair[int.widen(mid2)])
+    let p34: u64 = int.widen(pair[int.widen(lo2)])
+    let w: u32 = int.truncate(b0 | (p12 << 8) | ((p34 & 0xff) << 24))
+    list.put_word_le(mut out, w)
+    list.push(mut out, int.truncate(p34 >> 8))
+}
+
+fn put_10_digits(mut out: Bytes, lut: Inline[u8, 58], pair: Inline[u16, 3364], hi: u32, lo: u32) {
+    let h3 = hi / BASE58_2
+    let hlo2 = int.wrapping_sub(hi, int.wrapping_mul(h3, BASE58_2))
+    let h0 = h3 / BASE58_2
+    let hmid2 = int.wrapping_sub(h3, int.wrapping_mul(h0, BASE58_2))
+    let l3 = lo / BASE58_2
+    let llo2 = int.wrapping_sub(lo, int.wrapping_mul(l3, BASE58_2))
+    let l0 = l3 / BASE58_2
+    let lmid2 = int.wrapping_sub(l3, int.wrapping_mul(l0, BASE58_2))
+    let w0: u64 = int.widen(lut[int.widen(h0)])
+        | (int.widen(pair[int.widen(hmid2)]) << 8)
+        | (int.widen(pair[int.widen(hlo2)]) << 24)
+        | (int.widen(lut[int.widen(l0)]) << 40)
+        | (int.widen(pair[int.widen(lmid2)]) << 48)
+    list.put_word_le(mut out, w0)
+    list.put_word_le(mut out, pair[int.widen(llo2)])
+}
+
+fn emit_base58_5_limbs(
+    limbs: List[u32],
+    len: u64,
+    zeros: u64,
+    lut: Inline[u8, 58],
+    pair: Inline[u16, 3364],
+) -> String {
+    let mut first = 0u64
+    while first < len && limbs[first] == 0 {
+        first += 1
+    }
+    let mut top_buf: Inline[u8, 5] = [0; 5]
+    let mut v = limbs[first]
+    let mut start = 5u64
+    while v > 0 {
+        let q = v / 58
+        start -= 1
+        top_buf[start] = lut[int.widen(int.wrapping_sub(v, int.wrapping_mul(q, 58)))]
+        v = q
+    }
+    let top_len = 5 - start
+    let rem = len - 1 - first
+    let out_len = zeros + top_len + rem * 5
+    let mut out: Bytes = list.with_capacity(out_len)
+    if zeros > 0 {
+        list.fill(mut out, zeros, b'1')
+    }
+    for k in start .. 5 {
+        list.push(mut out, top_buf[k])
+    }
+    let mut i = first + 1
+    while i + 1 < len {
+        put_10_digits(mut out, lut, pair, limbs[i], limbs[i + 1])
+        i += 2
+    }
+    if i < len {
+        put_5_digits(mut out, lut, pair, limbs[i])
+    }
+    result.unwrap(string.from_utf8(take out))
+}
+
+fn load_be_tail(data: Bytes, start: u64, end: u64) -> u64 noalloc {
+    let mut acc = 0u64
+    let mut p = start
+    while p < end {
+        acc = (acc << 8) | int.widen(data[p])
+        p += 1
+    }
+    acc
+}
+
+fn load_be_u256(data: Bytes, zeros: u64, n: u64) -> (u64, u64, u64, u64) noalloc {
+    if n == 32 && zeros == 0 {
+        return (
+            list.word_be(data, 0),
+            list.word_be(data, 8),
+            list.word_be(data, 16),
+            list.word_be(data, 24),
+        )
+    }
+    if n == 20 && zeros == 0 {
+        let hi: u32 = list.word_be(data, 0)
+        return (0, int.widen(hi), list.word_be(data, 4), list.word_be(data, 12))
+    }
+    let mut end = n
+    if end - zeros < 8 {
+        return (0, 0, 0, load_be_tail(data, zeros, end))
+    }
+    end -= 8
+    let w3: u64 = list.word_be(data, end)
+    if end - zeros < 8 {
+        return (0, 0, load_be_tail(data, zeros, end), w3)
+    }
+    end -= 8
+    let w2: u64 = list.word_be(data, end)
+    if end - zeros < 8 {
+        return (0, load_be_tail(data, zeros, end), w2, w3)
+    }
+    end -= 8
+    let w1: u64 = list.word_be(data, end)
+    let w0: u64 = if end - zeros == 8 {
+        list.word_be(data, zeros)
+    } else {
+        load_be_tail(data, zeros, end)
+    }
+    (w0, w1, w2, w3)
+}
+
+// Convert up to 32 big-endian bytes directly to 9 base-58^5 limbs.
+// Every column sum * (2^32 - 1) plus carry stays below 0x8800000000000000 < 2^64.
+fn encode_u256(
+    data: Bytes,
+    zeros: u64,
+    n: u64,
+    lut: Inline[u8, 58],
+    pair: Inline[u16, 3364],
+) -> String {
+    let (w0, w1, w2, w3) = if n == 32 && zeros == 0 {
+        (
+            list.word_be(data, 0),
+            list.word_be(data, 8),
+            list.word_be(data, 16),
+            list.word_be(data, 24),
+        )
+    } else {
+        load_be_u256(data, zeros, n)
+    }
+    let b0 = w0 >> 32
+    let b1 = w0 & 0xffffffff
+    let b2 = w1 >> 32
+    let b3 = w1 & 0xffffffff
+    let b4 = w2 >> 32
+    let b5 = w2 & 0xffffffff
+    let b6 = w3 >> 32
+    let b7 = w3 & 0xffffffff
+
+    if w0 == 0 && b2 == 0 {
+        let t8 = int.wrapping_add(
+            int.wrapping_add(int.wrapping_mul(b3, 21339008), int.wrapping_mul(b4, 357132832)),
+            int.wrapping_add(
+                int.wrapping_mul(b5, 410450016),
+                int.wrapping_add(int.wrapping_mul(b6, 356826688), b7),
+            ),
+        )
+        let t7 = int.wrapping_add(
+            int.wrapping_add(int.wrapping_mul(b3, 551597588), int.wrapping_mul(b4, 389432875)),
+            int.wrapping_add(int.wrapping_mul(b5, 537767569), int.wrapping_mul(b6, 6)),
+        )
+        let t6 = int.wrapping_add(
+            int.wrapping_mul(b3, 385795061),
+            int.wrapping_add(int.wrapping_mul(b4, 127692781), int.wrapping_mul(b5, 42)),
+        )
+        let t5 = int.wrapping_add(int.wrapping_mul(b3, 324463681), int.wrapping_mul(b4, 280))
+        let t4 = int.wrapping_mul(b3, 1833)
+
+        let c8 = t8 / BASE58_5
+        let l8: u32 = int.truncate(int.wrapping_sub(t8, int.wrapping_mul(c8, BASE58_5)))
+        let s7 = int.wrapping_add(t7, c8)
+        let c7 = s7 / BASE58_5
+        let l7: u32 = int.truncate(int.wrapping_sub(s7, int.wrapping_mul(c7, BASE58_5)))
+        let s6 = int.wrapping_add(t6, c7)
+        let c6 = s6 / BASE58_5
+        let l6: u32 = int.truncate(int.wrapping_sub(s6, int.wrapping_mul(c6, BASE58_5)))
+        let s5 = int.wrapping_add(t5, c6)
+        let c5 = s5 / BASE58_5
+        let l5: u32 = int.truncate(int.wrapping_sub(s5, int.wrapping_mul(c5, BASE58_5)))
+        let s4 = int.wrapping_add(t4, c5)
+        let c4 = s4 / BASE58_5
+        let l4: u32 = int.truncate(int.wrapping_sub(s4, int.wrapping_mul(c4, BASE58_5)))
+        let l3: u32 = int.truncate(c4)
+
+        let limbs: Inline[u32, 6] = [l3, l4, l5, l6, l7, l8]
+        return emit_base58_5_limbs(inline.as_list(limbs), 6, zeros, lut, pair)
+    }
+
+    let t8 = int.wrapping_add(
+        int.wrapping_add(
+            int.wrapping_add(int.wrapping_mul(b0, 379377856), int.wrapping_mul(b1, 153715680)),
+            int.wrapping_add(int.wrapping_mul(b2, 289024608), int.wrapping_mul(b3, 21339008)),
+        ),
+        int.wrapping_add(
+            int.wrapping_add(int.wrapping_mul(b4, 357132832), int.wrapping_mul(b5, 410450016)),
+            int.wrapping_add(int.wrapping_mul(b6, 356826688), b7),
+        ),
+    )
+    let t7 = int.wrapping_add(
+        int.wrapping_add(
+            int.wrapping_add(int.wrapping_mul(b0, 141436834), int.wrapping_mul(b1, 413102373)),
+            int.wrapping_add(int.wrapping_mul(b2, 247894721), int.wrapping_mul(b3, 551597588)),
+        ),
+        int.wrapping_add(
+            int.wrapping_add(int.wrapping_mul(b4, 389432875), int.wrapping_mul(b5, 537767569)),
+            int.wrapping_mul(b6, 6),
+        ),
+    )
+    let t6 = int.wrapping_add(
+        int.wrapping_add(
+            int.wrapping_add(int.wrapping_mul(b0, 214625350), int.wrapping_mul(b1, 209184527)),
+            int.wrapping_add(int.wrapping_mul(b2, 294005210), int.wrapping_mul(b3, 385795061)),
+        ),
+        int.wrapping_add(int.wrapping_mul(b4, 127692781), int.wrapping_mul(b5, 42)),
+    )
+    let t5 = int.wrapping_add(
+        int.wrapping_add(int.wrapping_mul(b0, 605448490), int.wrapping_mul(b1, 91512303)),
+        int.wrapping_add(
+            int.wrapping_add(int.wrapping_mul(b2, 3737691), int.wrapping_mul(b3, 324463681)),
+            int.wrapping_mul(b4, 280),
+        ),
+    )
+    let t4 = int.wrapping_add(
+        int.wrapping_add(int.wrapping_mul(b0, 300156666), int.wrapping_mul(b1, 118408823)),
+        int.wrapping_add(int.wrapping_mul(b2, 486083817), int.wrapping_mul(b3, 1833)),
+    )
+    let t3 = int.wrapping_add(
+        int.wrapping_add(int.wrapping_mul(b0, 437087610), int.wrapping_mul(b1, 646269101)),
+        int.wrapping_mul(b2, 11997),
+    )
+    let t2 = int.wrapping_add(int.wrapping_mul(b0, 77223048), int.wrapping_mul(b1, 78508))
+    let t1 = int.wrapping_mul(b0, 513735)
+
+    let c8 = t8 / BASE58_5
+    let l8: u32 = int.truncate(int.wrapping_sub(t8, int.wrapping_mul(c8, BASE58_5)))
+    let s7 = int.wrapping_add(t7, c8)
+    let c7 = s7 / BASE58_5
+    let l7: u32 = int.truncate(int.wrapping_sub(s7, int.wrapping_mul(c7, BASE58_5)))
+    let s6 = int.wrapping_add(t6, c7)
+    let c6 = s6 / BASE58_5
+    let l6: u32 = int.truncate(int.wrapping_sub(s6, int.wrapping_mul(c6, BASE58_5)))
+    let s5 = int.wrapping_add(t5, c6)
+    let c5 = s5 / BASE58_5
+    let l5: u32 = int.truncate(int.wrapping_sub(s5, int.wrapping_mul(c5, BASE58_5)))
+    let s4 = int.wrapping_add(t4, c5)
+    let c4 = s4 / BASE58_5
+    let l4: u32 = int.truncate(int.wrapping_sub(s4, int.wrapping_mul(c4, BASE58_5)))
+    let s3 = int.wrapping_add(t3, c4)
+    let c3 = s3 / BASE58_5
+    let l3: u32 = int.truncate(int.wrapping_sub(s3, int.wrapping_mul(c3, BASE58_5)))
+    let s2 = int.wrapping_add(t2, c3)
+    let c2 = s2 / BASE58_5
+    let l2: u32 = int.truncate(int.wrapping_sub(s2, int.wrapping_mul(c2, BASE58_5)))
+    let s1 = int.wrapping_add(t1, c2)
+    let c1 = s1 / BASE58_5
+    let l1: u32 = int.truncate(int.wrapping_sub(s1, int.wrapping_mul(c1, BASE58_5)))
+    let l0: u32 = int.truncate(c1)
+
+    let limbs: Inline[u32, 9] = [l0, l1, l2, l3, l4, l5, l6, l7, l8]
+    emit_base58_5_limbs(inline.as_list(limbs), 9, zeros, lut, pair)
+}
+
+// Convert 33..64 big-endian bytes directly to 18 base-58^5 limbs.
+// Reducing column 16 once after b0..b7 keeps every column + carry strictly below 2^64.
+fn encode_u512(
+    data: Bytes,
+    zeros: u64,
+    n: u64,
+    lut: Inline[u8, 58],
+    pair: Inline[u16, 3364],
+) -> String {
+    let (w0, w1, w2, w3) = if n == 64 && zeros == 0 {
+        (
+            list.word_be(data, 0),
+            list.word_be(data, 8),
+            list.word_be(data, 16),
+            list.word_be(data, 24),
+        )
+    } else {
+        load_be_u256(data, zeros, n - 32)
+    }
+    let w4: u64 = list.word_be(data, n - 32)
+    let w5: u64 = list.word_be(data, n - 24)
+    let w6: u64 = list.word_be(data, n - 16)
+    let w7: u64 = list.word_be(data, n - 8)
+
+    let b0 = w0 >> 32
+    let b1 = w0 & 0xffffffff
+    let b2 = w1 >> 32
+    let b3 = w1 & 0xffffffff
+    let b4 = w2 >> 32
+    let b5 = w2 & 0xffffffff
+    let b6 = w3 >> 32
+    let b7 = w3 & 0xffffffff
+    let b8 = w4 >> 32
+    let b9 = w4 & 0xffffffff
+    let b10 = w5 >> 32
+    let b11 = w5 & 0xffffffff
+    let b12 = w6 >> 32
+    let b13 = w6 & 0xffffffff
+    let b14 = w7 >> 32
+    let b15 = w7 & 0xffffffff
+
+    let t17 = int.wrapping_add(
+        int.wrapping_add(
+            int.wrapping_add(
+                int.wrapping_add(int.wrapping_mul(b0, 454901440), int.wrapping_mul(b1, 49699360)),
+                int.wrapping_add(int.wrapping_mul(b2, 308625792), int.wrapping_mul(b3, 59100544)),
+            ),
+            int.wrapping_add(
+                int.wrapping_add(int.wrapping_mul(b4, 64504928), int.wrapping_mul(b5, 458949280)),
+                int.wrapping_add(int.wrapping_mul(b6, 44963712), int.wrapping_mul(b7, 503769920)),
+            ),
+        ),
+        int.wrapping_add(
+            int.wrapping_add(
+                int.wrapping_add(int.wrapping_mul(b8, 379377856), int.wrapping_mul(b9, 153715680)),
+                int.wrapping_add(int.wrapping_mul(b10, 289024608), int.wrapping_mul(b11, 21339008)),
+            ),
+            int.wrapping_add(
+                int.wrapping_add(
+                    int.wrapping_mul(b12, 357132832),
+                    int.wrapping_mul(b13, 410450016),
+                ),
+                int.wrapping_add(int.wrapping_mul(b14, 356826688), b15),
+            ),
+        ),
+    )
+
+    let t16_hi = int.wrapping_add(
+        int.wrapping_add(
+            int.wrapping_add(int.wrapping_mul(b0, 650603058), int.wrapping_mul(b1, 626219915)),
+            int.wrapping_add(int.wrapping_mul(b2, 104784612), int.wrapping_mul(b3, 496097732)),
+        ),
+        int.wrapping_add(
+            int.wrapping_add(int.wrapping_mul(b4, 577276849), int.wrapping_mul(b5, 424550935)),
+            int.wrapping_add(int.wrapping_mul(b6, 430102516), int.wrapping_mul(b7, 626087230)),
+        ),
+    )
+    let c16_mid = t16_hi / BASE58_5
+    let r16_hi = int.wrapping_sub(t16_hi, int.wrapping_mul(c16_mid, BASE58_5))
+    let t16 = int.wrapping_add(
+        r16_hi,
+        int.wrapping_add(
+            int.wrapping_add(
+                int.wrapping_add(int.wrapping_mul(b8, 141436834), int.wrapping_mul(b9, 413102373)),
+                int.wrapping_add(
+                    int.wrapping_mul(b10, 247894721),
+                    int.wrapping_mul(b11, 551597588),
+                ),
+            ),
+            int.wrapping_add(
+                int.wrapping_add(
+                    int.wrapping_mul(b12, 389432875),
+                    int.wrapping_mul(b13, 537767569),
+                ),
+                int.wrapping_mul(b14, 6),
+            ),
+        ),
+    )
+
+    let t15 = int.wrapping_add(
+        c16_mid,
+        int.wrapping_add(
+            int.wrapping_add(
+                int.wrapping_add(
+                    int.wrapping_add(
+                        int.wrapping_mul(b0, 526403762),
+                        int.wrapping_mul(b1, 136986618),
+                    ),
+                    int.wrapping_add(
+                        int.wrapping_mul(b2, 644355351),
+                        int.wrapping_mul(b3, 74998585),
+                    ),
+                ),
+                int.wrapping_add(
+                    int.wrapping_add(
+                        int.wrapping_mul(b4, 36908802),
+                        int.wrapping_mul(b5, 499113091),
+                    ),
+                    int.wrapping_add(
+                        int.wrapping_mul(b6, 160126051),
+                        int.wrapping_mul(b7, 136596846),
+                    ),
+                ),
+            ),
+            int.wrapping_add(
+                int.wrapping_add(
+                    int.wrapping_add(
+                        int.wrapping_mul(b8, 214625350),
+                        int.wrapping_mul(b9, 209184527),
+                    ),
+                    int.wrapping_add(
+                        int.wrapping_mul(b10, 294005210),
+                        int.wrapping_mul(b11, 385795061),
+                    ),
+                ),
+                int.wrapping_add(int.wrapping_mul(b12, 127692781), int.wrapping_mul(b13, 42)),
+            ),
+        ),
+    )
+
+    let t14 = int.wrapping_add(
+        int.wrapping_add(
+            int.wrapping_add(
+                int.wrapping_add(int.wrapping_mul(b0, 38066284), int.wrapping_mul(b1, 214020719)),
+                int.wrapping_add(int.wrapping_mul(b2, 184514320), int.wrapping_mul(b3, 291820402)),
+            ),
+            int.wrapping_add(
+                int.wrapping_add(int.wrapping_mul(b4, 522665809), int.wrapping_mul(b5, 597442702)),
+                int.wrapping_add(int.wrapping_mul(b6, 574729546), int.wrapping_mul(b7, 164019635)),
+            ),
+        ),
+        int.wrapping_add(
+            int.wrapping_add(int.wrapping_mul(b8, 605448490), int.wrapping_mul(b9, 91512303)),
+            int.wrapping_add(
+                int.wrapping_add(int.wrapping_mul(b10, 3737691), int.wrapping_mul(b11, 324463681)),
+                int.wrapping_mul(b12, 280),
+            ),
+        ),
+    )
+
+    let t13 = int.wrapping_add(
+        int.wrapping_add(
+            int.wrapping_add(
+                int.wrapping_add(int.wrapping_mul(b0, 190199623), int.wrapping_mul(b1, 635841659)),
+                int.wrapping_add(int.wrapping_mul(b2, 45134568), int.wrapping_mul(b3, 78190744)),
+            ),
+            int.wrapping_add(
+                int.wrapping_add(int.wrapping_mul(b4, 347328982), int.wrapping_mul(b5, 199595821)),
+                int.wrapping_add(int.wrapping_mul(b6, 404203788), int.wrapping_mul(b7, 194569730)),
+            ),
+        ),
+        int.wrapping_add(
+            int.wrapping_add(int.wrapping_mul(b8, 300156666), int.wrapping_mul(b9, 118408823)),
+            int.wrapping_add(int.wrapping_mul(b10, 486083817), int.wrapping_mul(b11, 1833)),
+        ),
+    )
+
+    let t12 = int.wrapping_add(
+        int.wrapping_add(
+            int.wrapping_add(
+                int.wrapping_add(int.wrapping_mul(b0, 366351977), int.wrapping_mul(b1, 398051646)),
+                int.wrapping_add(int.wrapping_mul(b2, 144614682), int.wrapping_mul(b3, 176791855)),
+            ),
+            int.wrapping_add(
+                int.wrapping_add(int.wrapping_mul(b4, 117185012), int.wrapping_mul(b5, 526964023)),
+                int.wrapping_add(int.wrapping_mul(b6, 210481832), int.wrapping_mul(b7, 513969330)),
+            ),
+        ),
+        int.wrapping_add(
+            int.wrapping_add(int.wrapping_mul(b8, 437087610), int.wrapping_mul(b9, 646269101)),
+            int.wrapping_mul(b10, 11997),
+        ),
+    )
+
+    let t11 = int.wrapping_add(
+        int.wrapping_add(
+            int.wrapping_add(
+                int.wrapping_add(int.wrapping_mul(b0, 746799), int.wrapping_mul(b1, 480359048)),
+                int.wrapping_add(int.wrapping_mul(b2, 467589845), int.wrapping_mul(b3, 520263169)),
+            ),
+            int.wrapping_add(
+                int.wrapping_add(int.wrapping_mul(b4, 109507367), int.wrapping_mul(b5, 264290972)),
+                int.wrapping_add(int.wrapping_mul(b6, 595017589), int.wrapping_mul(b7, 30977630)),
+            ),
+        ),
+        int.wrapping_add(int.wrapping_mul(b8, 77223048), int.wrapping_mul(b9, 78508)),
+    )
+
+    let t10 = int.wrapping_add(
+        int.wrapping_add(
+            int.wrapping_add(
+                int.wrapping_add(int.wrapping_mul(b0, 492128779), int.wrapping_mul(b1, 129419325)),
+                int.wrapping_add(int.wrapping_mul(b2, 453637228), int.wrapping_mul(b3, 487877412)),
+            ),
+            int.wrapping_add(
+                int.wrapping_add(int.wrapping_mul(b4, 448949512), int.wrapping_mul(b5, 535878743)),
+                int.wrapping_add(int.wrapping_mul(b6, 148640294), int.wrapping_mul(b7, 325788598)),
+            ),
+        ),
+        int.wrapping_mul(b8, 513735),
+    )
+
+    let t9 = int.wrapping_add(
+        int.wrapping_add(
+            int.wrapping_add(int.wrapping_mul(b0, 377738089), int.wrapping_mul(b1, 215140626)),
+            int.wrapping_add(int.wrapping_mul(b2, 212906911), int.wrapping_mul(b3, 413254725)),
+        ),
+        int.wrapping_add(
+            int.wrapping_add(int.wrapping_mul(b4, 100001224), int.wrapping_mul(b5, 281429047)),
+            int.wrapping_add(int.wrapping_mul(b6, 294590275), int.wrapping_mul(b7, 3361701)),
+        ),
+    )
+
+    let t8 = int.wrapping_add(
+        int.wrapping_add(
+            int.wrapping_add(int.wrapping_mul(b0, 403284731), int.wrapping_mul(b1, 337765723)),
+            int.wrapping_add(int.wrapping_mul(b2, 527697587), int.wrapping_mul(b3, 372802935)),
+        ),
+        int.wrapping_add(
+            int.wrapping_add(int.wrapping_mul(b4, 379818553), int.wrapping_mul(b5, 651677945)),
+            int.wrapping_mul(b6, 21997789),
+        ),
+    )
+
+    let t7 = int.wrapping_add(
+        int.wrapping_add(
+            int.wrapping_add(int.wrapping_mul(b0, 502967496), int.wrapping_mul(b1, 571208415)),
+            int.wrapping_add(int.wrapping_mul(b2, 239296485), int.wrapping_mul(b3, 479690581)),
+        ),
+        int.wrapping_add(int.wrapping_mul(b4, 455976778), int.wrapping_mul(b5, 143945778)),
+    )
+
+    let t6 = int.wrapping_add(
+        int.wrapping_add(int.wrapping_mul(b0, 221591423), int.wrapping_mul(b1, 208884256)),
+        int.wrapping_add(
+            int.wrapping_add(int.wrapping_mul(b2, 517024870), int.wrapping_mul(b3, 500124311)),
+            int.wrapping_mul(b4, 285573662),
+        ),
+    )
+
+    let t5 = int.wrapping_add(
+        int.wrapping_add(
+            int.wrapping_add(int.wrapping_mul(b0, 81912456), int.wrapping_mul(b1, 266024478)),
+            int.wrapping_add(int.wrapping_mul(b2, 141201404), int.wrapping_mul(b3, 256449755)),
+        ),
+        b4,
+    )
+
+    let t4 = int.wrapping_add(
+        int.wrapping_add(int.wrapping_mul(b0, 632289089), int.wrapping_mul(b1, 30641941)),
+        int.wrapping_add(int.wrapping_mul(b2, 295059608), int.wrapping_mul(b3, 9)),
+    )
+
+    let t3 = int.wrapping_add(
+        int.wrapping_add(int.wrapping_mul(b0, 577092685), int.wrapping_mul(b1, 68350375)),
+        int.wrapping_mul(b2, 61),
+    )
+
+    let t2 = int.wrapping_add(int.wrapping_mul(b0, 149457141), int.wrapping_mul(b1, 402))
+    let t1 = int.wrapping_mul(b0, 2631)
+
+    let c17 = t17 / BASE58_5
+    let l17: u32 = int.truncate(int.wrapping_sub(t17, int.wrapping_mul(c17, BASE58_5)))
+    let s16 = int.wrapping_add(t16, c17)
+    let c16 = s16 / BASE58_5
+    let l16: u32 = int.truncate(int.wrapping_sub(s16, int.wrapping_mul(c16, BASE58_5)))
+    let s15 = int.wrapping_add(t15, c16)
+    let c15 = s15 / BASE58_5
+    let l15: u32 = int.truncate(int.wrapping_sub(s15, int.wrapping_mul(c15, BASE58_5)))
+    let s14 = int.wrapping_add(t14, c15)
+    let c14 = s14 / BASE58_5
+    let l14: u32 = int.truncate(int.wrapping_sub(s14, int.wrapping_mul(c14, BASE58_5)))
+    let s13 = int.wrapping_add(t13, c14)
+    let c13 = s13 / BASE58_5
+    let l13: u32 = int.truncate(int.wrapping_sub(s13, int.wrapping_mul(c13, BASE58_5)))
+    let s12 = int.wrapping_add(t12, c13)
+    let c12 = s12 / BASE58_5
+    let l12: u32 = int.truncate(int.wrapping_sub(s12, int.wrapping_mul(c12, BASE58_5)))
+    let s11 = int.wrapping_add(t11, c12)
+    let c11 = s11 / BASE58_5
+    let l11: u32 = int.truncate(int.wrapping_sub(s11, int.wrapping_mul(c11, BASE58_5)))
+    let s10 = int.wrapping_add(t10, c11)
+    let c10 = s10 / BASE58_5
+    let l10: u32 = int.truncate(int.wrapping_sub(s10, int.wrapping_mul(c10, BASE58_5)))
+    let s9 = int.wrapping_add(t9, c10)
+    let c9 = s9 / BASE58_5
+    let l9: u32 = int.truncate(int.wrapping_sub(s9, int.wrapping_mul(c9, BASE58_5)))
+    let s8 = int.wrapping_add(t8, c9)
+    let c8 = s8 / BASE58_5
+    let l8: u32 = int.truncate(int.wrapping_sub(s8, int.wrapping_mul(c8, BASE58_5)))
+    let s7 = int.wrapping_add(t7, c8)
+    let c7 = s7 / BASE58_5
+    let l7: u32 = int.truncate(int.wrapping_sub(s7, int.wrapping_mul(c7, BASE58_5)))
+    let s6 = int.wrapping_add(t6, c7)
+    let c6 = s6 / BASE58_5
+    let l6: u32 = int.truncate(int.wrapping_sub(s6, int.wrapping_mul(c6, BASE58_5)))
+    let s5 = int.wrapping_add(t5, c6)
+    let c5 = s5 / BASE58_5
+    let l5: u32 = int.truncate(int.wrapping_sub(s5, int.wrapping_mul(c5, BASE58_5)))
+    let s4 = int.wrapping_add(t4, c5)
+    let c4 = s4 / BASE58_5
+    let l4: u32 = int.truncate(int.wrapping_sub(s4, int.wrapping_mul(c4, BASE58_5)))
+    let s3 = int.wrapping_add(t3, c4)
+    let c3 = s3 / BASE58_5
+    let l3: u32 = int.truncate(int.wrapping_sub(s3, int.wrapping_mul(c3, BASE58_5)))
+    let s2 = int.wrapping_add(t2, c3)
+    let c2 = s2 / BASE58_5
+    let l2: u32 = int.truncate(int.wrapping_sub(s2, int.wrapping_mul(c2, BASE58_5)))
+    let s1 = int.wrapping_add(t1, c2)
+    let c1 = s1 / BASE58_5
+    let l1: u32 = int.truncate(int.wrapping_sub(s1, int.wrapping_mul(c1, BASE58_5)))
+    let l0: u32 = int.truncate(c1)
+
+    let limbs: Inline[
+        u32,
+        18,
+    ] = [l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12, l13, l14, l15, l16, l17]
+    emit_base58_5_limbs(inline.as_list(limbs), 18, zeros, lut, pair)
 }
 
 fn emit_limbs_to_string(
@@ -189,6 +793,7 @@ fn emit_limbs_to_string(
     limb_len: u64,
     zeros: u64,
     lut: Inline[u8, 58],
+    pair: Inline[u16, 3364],
 ) -> String {
     let mut top_buf: Inline[u8, 10] = [0; 10]
     let mut v = limbs[limb_len - 1]
@@ -196,27 +801,25 @@ fn emit_limbs_to_string(
     while v > 0 {
         let q = v / 58
         start -= 1
-        top_buf[start] = lut[v - q * 58]
+        top_buf[start] = lut[int.wrapping_sub(v, int.wrapping_mul(q, 58))]
         v = q
     }
     let top_len = 10 - start
     let out_len = zeros + top_len + (limb_len - 1) * 10
     let mut out: Bytes = list.with_capacity(out_len)
-    list.fill(mut out, out_len, b'1')
-    let mut dst = zeros
+    if zeros > 0 {
+        list.fill(mut out, zeros, b'1')
+    }
     for k in start .. 10 {
-        out[dst] = top_buf[k]
-        dst += 1
+        list.push(mut out, top_buf[k])
     }
     let mut idx = limb_len - 1
     while idx > 0 {
         idx -= 1
         let limb = limbs[idx]
         let hi = limb / BASE58_5
-        let lo = limb - hi * BASE58_5
-        write_5_digits(mut out, dst, lut, int.truncate(hi))
-        write_5_digits(mut out, dst + 5, lut, int.truncate(lo))
-        dst += 10
+        let lo = int.wrapping_sub(limb, int.wrapping_mul(hi, BASE58_5))
+        put_10_digits(mut out, lut, pair, int.truncate(hi), int.truncate(lo))
     }
     result.unwrap(string.from_utf8(take out))
 }
@@ -235,66 +838,137 @@ fn leading_bytes(data: Bytes, zeros: u64, count: u64) -> (u64, u64) noalloc {
 // For B = 58^10, rounding 2^120/B down loses less than x/2^64 in the
 // quotient. Even with carry < 2^56, the remainder is below 2B, so its
 // low word is exact and one subtraction suffices.
-fn encode_small(data: Bytes, zeros: u64, n: u64, lut: Inline[u8, 58]) -> String {
+fn step_base58_10(x: u64, carry: u64) -> (u64, u64) noalloc {
+    let (q, _) = int.mul_wide(x, TWO_POW_120_DIV_BASE58_10)
+    let r = int.wrapping_sub(x << 56, int.wrapping_mul(q, BASE58_10))
+    let sum = int.wrapping_add(r, carry)
+    let sub = int.wrapping_sub(sum, BASE58_10)
+    let over = sum >= BASE58_10
+    let digit = if over {
+        sub
+    } else {
+        sum
+    }
+    let next_carry = if over {
+        int.wrapping_add(q, 1)
+    } else {
+        q
+    }
+    (digit, next_carry)
+}
+
+fn encode_small(
+    data: Bytes,
+    zeros: u64,
+    n: u64,
+    lut: Inline[u8, 58],
+    pair: Inline[u16, 3364],
+) -> String {
     let count = n - zeros
     let mut limbs: Inline[u64, 24] = [0; 24]
     let mut limb_len = 1u64
     let (start, head) = leading_bytes(data, zeros, count)
     let mut pos = start
     limbs[0] = head
-    while pos < n {
+    if (n - pos) % 14 != 0 {
         let mut carry: u64 = list.word_be(data, pos - 1) & 0x00ffffffffffffff
-        for i in 0u64 .. limb_len {
-            let x = limbs[i]
-            let (q, _) = int.mul_wide(x, TWO_POW_120_DIV_BASE58_10)
-            let r = int.wrapping_sub(x << 56, int.wrapping_mul(q, BASE58_10))
-            let sum = int.wrapping_add(r, carry)
-            let extra = if sum >= BASE58_10 {
-                1u64
-            } else {
-                0u64
-            }
-            let digit = int.wrapping_sub(sum, BASE58_10 & int.wrapping_sub(0u64, extra))
-            limbs[i] = digit
-            carry = int.wrapping_add(q, extra)
-        }
-        if carry != 0 {
-            limbs[limb_len] = carry
-            limb_len += 1
+        let (d, c) = step_base58_10(limbs[0], carry)
+        limbs[0] = d
+        if c != 0 {
+            limbs[1] = c
+            limb_len = 2
         }
         pos += 7
     }
-    emit_limbs_to_string(inline.as_list(limbs), limb_len, zeros, lut)
+    while pos < n {
+        let mut c1: u64 = list.word_be(data, pos - 1) & 0x00ffffffffffffff
+        let mut c2: u64 = list.word_be(data, pos + 6) & 0x00ffffffffffffff
+        for i in 0u64 .. limb_len {
+            let (d1, n1) = step_base58_10(limbs[i], c1)
+            let (d2, n2) = step_base58_10(d1, c2)
+            limbs[i] = d2
+            c1 = n1
+            c2 = n2
+        }
+        if c1 != 0 {
+            let (d, top) = step_base58_10(c1, c2)
+            limbs[limb_len] = d
+            limb_len += 1
+            if top != 0 {
+                limbs[limb_len] = top
+                limb_len += 1
+            }
+        } else if c2 != 0 {
+            limbs[limb_len] = c2
+            limb_len += 1
+        }
+        pos += 14
+    }
+    emit_limbs_to_string(inline.as_list(limbs), limb_len, zeros, lut, pair)
 }
 
-fn encode_large(data: Bytes, zeros: u64, n: u64, lut: Inline[u8, 58]) -> String {
+fn encode_large(
+    data: Bytes,
+    zeros: u64,
+    n: u64,
+    lut: Inline[u8, 58],
+    pair: Inline[u16, 3364],
+) -> String {
     let count = n - zeros
-    let mut limbs: List[u64] = list.with_capacity(count / 7 + 1)
+    let mut limbs: List[u64] = list.with_capacity(count / 7 + 2)
     let (start, head) = leading_bytes(data, zeros, count)
     let mut pos = start
     list.push(mut limbs, head)
-    while pos < n {
+    if (n - pos) % 14 != 0 {
         let mut carry: u64 = list.word_be(data, pos - 1) & 0x00ffffffffffffff
-        for i in 0u64 .. list.len(limbs) {
-            let x = limbs[i]
-            let (q, _) = int.mul_wide(x, TWO_POW_120_DIV_BASE58_10)
-            let r = int.wrapping_sub(x << 56, int.wrapping_mul(q, BASE58_10))
-            let sum = int.wrapping_add(r, carry)
-            let extra = if sum >= BASE58_10 {
-                1u64
-            } else {
-                0u64
-            }
-            let digit = int.wrapping_sub(sum, BASE58_10 & int.wrapping_sub(0u64, extra))
-            limbs[i] = digit
-            carry = int.wrapping_add(q, extra)
-        }
-        if carry != 0 {
-            list.push(mut limbs, carry)
+        let (d, c) = step_base58_10(limbs[0], carry)
+        limbs[0] = d
+        if c != 0 {
+            list.push(mut limbs, c)
         }
         pos += 7
     }
-    emit_limbs_to_string(limbs, list.len(limbs), zeros, lut)
+    while pos < n {
+        let mut c1: u64 = list.word_be(data, pos - 1) & 0x00ffffffffffffff
+        let mut c2: u64 = list.word_be(data, pos + 6) & 0x00ffffffffffffff
+        for i in 0u64 .. list.len(limbs) {
+            let (d1, n1) = step_base58_10(limbs[i], c1)
+            let (d2, n2) = step_base58_10(d1, c2)
+            limbs[i] = d2
+            c1 = n1
+            c2 = n2
+        }
+        if c1 != 0 {
+            let (d, top) = step_base58_10(c1, c2)
+            list.push(mut limbs, d)
+            if top != 0 {
+                list.push(mut limbs, top)
+            }
+        } else if c2 != 0 {
+            list.push(mut limbs, c2)
+        }
+        pos += 14
+    }
+    emit_limbs_to_string(limbs, list.len(limbs), zeros, lut, pair)
+}
+
+fn encode_with(
+    data: Bytes,
+    zeros: u64,
+    n: u64,
+    lut: Inline[u8, 58],
+    pair: Inline[u16, 3364],
+) -> String {
+    let count = n - zeros
+    if count <= 32 {
+        encode_u256(data, zeros, n, lut, pair)
+    } else if count <= 64 {
+        encode_u512(data, zeros, n, lut, pair)
+    } else if count <= 160 {
+        encode_small(data, zeros, n, lut, pair)
+    } else {
+        encode_large(data, zeros, n, lut, pair)
+    }
 }
 
 pub fn encode(data: Bytes, kind: Alphabet) -> String {
@@ -308,14 +982,9 @@ pub fn encode(data: Bytes, kind: Alphabet) -> String {
         string.push_fill(mut out, '1', zeros)
         return take out
     }
-    let lut = match kind {
-        Bitcoin => BITCOIN_BYTES,
-        Flickr => FLICKR_BYTES,
-    }
-    if n - zeros <= 160 {
-        encode_small(data, zeros, n, lut)
-    } else {
-        encode_large(data, zeros, n, lut)
+    match kind {
+        Bitcoin => encode_with(data, zeros, n, BITCOIN_BYTES, BITCOIN_PAIR),
+        Flickr => encode_with(data, zeros, n, FLICKR_BYTES, FLICKR_PAIR),
     }
 }
 
@@ -343,35 +1012,48 @@ fn emit_limbs_to_bytes(limbs: List[u64], limb_len: u64, zeros: u64) -> Bytes {
     take out
 }
 
-fn read_ten(raw: Bytes, pos: u64, lut: Inline[u8, 256]) -> Option[u64] noalloc {
-    let d0 = lut[raw[pos]]
-    let d1 = lut[raw[pos + 1]]
-    let d2 = lut[raw[pos + 2]]
-    let d3 = lut[raw[pos + 3]]
-    let d4 = lut[raw[pos + 4]]
-    let d5 = lut[raw[pos + 5]]
-    let d6 = lut[raw[pos + 6]]
-    let d7 = lut[raw[pos + 7]]
-    let d8 = lut[raw[pos + 8]]
-    let d9 = lut[raw[pos + 9]]
-    if ((d0 | d1 | d2 | d3 | d4) | (d5 | d6 | d7 | d8 | d9)) >= 64 {
-        return None
+fn read_ten(raw: Bytes, pos: u64, lut: Inline[u8, 256]) -> u64 noalloc {
+    let w0: u64 = list.word_le(raw, pos)
+    let w1: u16 = list.word_le(raw, pos + 8)
+    let mut d = lut[w0 & 255]
+    let mut err = d
+    let mut hi5: u64 = int.widen(d)
+    d = lut[(w0 >> 8) & 255]
+    err |= d
+    hi5 = int.wrapping_add(int.wrapping_mul(hi5, 58), int.widen(d))
+    d = lut[(w0 >> 16) & 255]
+    err |= d
+    hi5 = int.wrapping_add(int.wrapping_mul(hi5, 58), int.widen(d))
+    d = lut[(w0 >> 24) & 255]
+    err |= d
+    hi5 = int.wrapping_add(int.wrapping_mul(hi5, 58), int.widen(d))
+    d = lut[(w0 >> 32) & 255]
+    err |= d
+    hi5 = int.wrapping_add(int.wrapping_mul(hi5, 58), int.widen(d))
+
+    d = lut[(w0 >> 40) & 255]
+    err |= d
+    let mut lo5: u64 = int.widen(d)
+    d = lut[(w0 >> 48) & 255]
+    err |= d
+    lo5 = int.wrapping_add(int.wrapping_mul(lo5, 58), int.widen(d))
+    d = lut[w0 >> 56]
+    err |= d
+    lo5 = int.wrapping_add(int.wrapping_mul(lo5, 58), int.widen(d))
+    d = lut[int.widen(w1 & 255)]
+    err |= d
+    lo5 = int.wrapping_add(int.wrapping_mul(lo5, 58), int.widen(d))
+    d = lut[int.widen(w1 >> 8)]
+    err |= d
+    if err >= 64 {
+        return INVALID_TEN
     }
-    let hi5: u64 = (
-        ((int.widen(d0) * 58 + int.widen(d1)) * 58 + int.widen(d2)) * 58 + int.widen(d3)
-    )
-        * 58
-        + int.widen(d4)
-    let lo5: u64 = (
-        ((int.widen(d5) * 58 + int.widen(d6)) * 58 + int.widen(d7)) * 58 + int.widen(d8)
-    )
-        * 58
-        + int.widen(d9)
-    Some(hi5 * BASE58_5 + lo5)
+    lo5 = int.wrapping_add(int.wrapping_mul(lo5, 58), int.widen(d))
+    int.wrapping_add(int.wrapping_mul(hi5, BASE58_5), lo5)
 }
 
-fn append_ten(x: u64, carry: u64) -> (u64, u64) noalloc {
-    let (hi, lo) = int.mul_wide(x, BASE58_10)
+fn mul_add_u64(x: u64, mult: u64, carry: u64) -> (u64, u64) noalloc {
+    let (hi, lo) = int.mul_wide(x, mult)
     let sum = int.wrapping_add(lo, carry)
     (
         sum,
@@ -386,83 +1068,177 @@ fn append_ten(x: u64, carry: u64) -> (u64, u64) noalloc {
     )
 }
 
-fn decode_small(raw: Bytes, zeros: u64, n: u64, lut: Inline[u8, 256]) -> Result[Bytes, Error] {
-    let mut limbs: Inline[u64, 24] = [0; 24]
-    let mut limb_len = 0u64
+fn append_ten(x: u64, carry: u64) -> (u64, u64) noalloc {
+    mul_add_u64(x, BASE58_10, carry)
+}
+
+// Decode up to 44 non-'1' base-58 digits (58^44 < 2^258 < 2^320) entirely in 5 scalar limbs.
+fn decode_u256(raw: Bytes, zeros: u64, n: u64, lut: Inline[u8, 256]) -> Result[Bytes, Error] {
+    let mut l0 = 0u64
+    let mut l1 = 0u64
+    let mut l2 = 0u64
+    let mut l3 = 0u64
+    let mut l4 = 0u64
     let mut pos = zeros
-    while pos + 10 <= n {
-        let d0 = lut[raw[pos]]
-        let d1 = lut[raw[pos + 1]]
-        let d2 = lut[raw[pos + 2]]
-        let d3 = lut[raw[pos + 3]]
-        let d4 = lut[raw[pos + 4]]
-        let d5 = lut[raw[pos + 5]]
-        let d6 = lut[raw[pos + 6]]
-        let d7 = lut[raw[pos + 7]]
-        let d8 = lut[raw[pos + 8]]
-        let d9 = lut[raw[pos + 9]]
-        if ((d0 | d1 | d2 | d3 | d4) | (d5 | d6 | d7 | d8 | d9)) >= 64 {
+    if pos + 10 <= n {
+        let c0 = read_ten(raw, pos, lut)
+        if c0 == INVALID_TEN {
             return Error(InvalidDigit())
         }
-        let hi5: u64 = (
-            ((int.widen(d0) * 58 + int.widen(d1)) * 58 + int.widen(d2)) * 58 + int.widen(d3)
-        )
-            * 58
-            + int.widen(d4)
-        let lo5: u64 = (
-            ((int.widen(d5) * 58 + int.widen(d6)) * 58 + int.widen(d7)) * 58 + int.widen(d8)
-        )
-            * 58
-            + int.widen(d9)
-        let mut carry = hi5 * BASE58_5 + lo5
-        for i in 0u64 .. limb_len {
-            let (hi, lo) = int.mul_wide(limbs[i], BASE58_10)
-            let sum = int.wrapping_add(lo, carry)
-            limbs[i] = sum
-            carry = int.wrapping_add(
-                hi,
-                if sum < lo {
-                    1u64
-                } else {
-                    0u64
-                },
-            )
-        }
-        if carry != 0 {
-            limbs[limb_len] = carry
-            limb_len += 1
-        }
+        l0 = c0
         pos += 10
+        if pos + 10 <= n {
+            let c1 = read_ten(raw, pos, lut)
+            if c1 == INVALID_TEN {
+                return Error(InvalidDigit())
+            }
+            let (s0, k0) = mul_add_u64(l0, BASE58_10, c1)
+            l0 = s0
+            l1 = k0
+            pos += 10
+            if pos + 10 <= n {
+                let c2 = read_ten(raw, pos, lut)
+                if c2 == INVALID_TEN {
+                    return Error(InvalidDigit())
+                }
+                let (s0b, k0b) = mul_add_u64(l0, BASE58_10, c2)
+                let (s1b, k1b) = mul_add_u64(l1, BASE58_10, k0b)
+                l0 = s0b
+                l1 = s1b
+                l2 = k1b
+                pos += 10
+                if pos + 10 <= n {
+                    let c3 = read_ten(raw, pos, lut)
+                    if c3 == INVALID_TEN {
+                        return Error(InvalidDigit())
+                    }
+                    let (s0c, k0c) = mul_add_u64(l0, BASE58_10, c3)
+                    let (s1c, k1c) = mul_add_u64(l1, BASE58_10, k0c)
+                    let (s2c, k2c) = mul_add_u64(l2, BASE58_10, k1c)
+                    l0 = s0c
+                    l1 = s1c
+                    l2 = s2c
+                    l3 = k2c
+                    pos += 10
+                }
+            }
+        }
     }
     if pos < n {
         let rem = n - pos
-        let mut carry = 0u64
+        let mut tail = 0u64
         while pos < n {
             let d = lut[raw[pos]]
             if d >= 64 {
                 return Error(InvalidDigit())
             }
-            carry = carry * 58 + int.widen(d)
+            tail = int.wrapping_add(int.wrapping_mul(tail, 58), int.widen(d))
             pos += 1
         }
         let mult = POW58[rem]
+        let (s0, k0) = mul_add_u64(l0, mult, tail)
+        let (s1, k1) = mul_add_u64(l1, mult, k0)
+        let (s2, k2) = mul_add_u64(l2, mult, k1)
+        let (s3, k3) = mul_add_u64(l3, mult, k2)
+        l0 = s0
+        l1 = s1
+        l2 = s2
+        l3 = s3
+        l4 = k3
+    }
+    if l4 == 0 && zeros == 0 {
+        if l3 >= 0x0100000000000000 {
+            let mut out: Bytes = list.with_capacity(32)
+            list.put_word_be(mut out, l3)
+            list.put_word_be(mut out, l2)
+            list.put_word_be(mut out, l1)
+            list.put_word_be(mut out, l0)
+            return Ok(take out)
+        }
+        if l3 == 0 && l2 >= 0x01000000 && l2 <= 0xffffffff {
+            let mut out: Bytes = list.with_capacity(20)
+            let hi: u32 = int.truncate(l2)
+            list.put_word_be(mut out, hi)
+            list.put_word_be(mut out, l1)
+            list.put_word_be(mut out, l0)
+            return Ok(take out)
+        }
+    }
+    let limb_len: u64 = if l4 != 0 {
+        5
+    } else if l3 != 0 {
+        4
+    } else if l2 != 0 {
+        3
+    } else if l1 != 0 {
+        2
+    } else {
+        1
+    }
+    let limbs: Inline[u64, 5] = [l0, l1, l2, l3, l4]
+    Ok(emit_limbs_to_bytes(inline.as_list(limbs), limb_len, zeros))
+}
+
+fn decode_small(raw: Bytes, zeros: u64, n: u64, lut: Inline[u8, 256]) -> Result[Bytes, Error] {
+    let count = n - zeros
+    let mut limbs: Inline[u64, 24] = [0; 24]
+    let mut limb_len = 0u64
+    let mut pos = zeros
+    let first = count % 10
+    let mut head = 0u64
+    while pos < zeros + first {
+        let d = lut[raw[pos]]
+        if d >= 64 {
+            return Error(InvalidDigit())
+        }
+        head = head * 58 + int.widen(d)
+        pos += 1
+    }
+    if (n - pos) % 20 != 0 {
+        let d = read_ten(raw, pos, lut)
+        if d == INVALID_TEN {
+            return Error(InvalidDigit())
+        }
+        let (low, top) = append_ten(head, d)
+        limbs[0] = low
+        limb_len = 1
+        if top != 0 {
+            limbs[1] = top
+            limb_len = 2
+        }
+        pos += 10
+    } else if head != 0 {
+        limbs[0] = head
+        limb_len = 1
+    }
+    while pos < n {
+        let a = read_ten(raw, pos, lut)
+        if a == INVALID_TEN {
+            return Error(InvalidDigit())
+        }
+        let b = read_ten(raw, pos + 10, lut)
+        if b == INVALID_TEN {
+            return Error(InvalidDigit())
+        }
+        let mut upper = a
+        let mut lower = b
         for i in 0u64 .. limb_len {
-            let (hi, lo) = int.mul_wide(limbs[i], mult)
-            let sum = int.wrapping_add(lo, carry)
+            let (mid, nu) = mul_add_u64(limbs[i], BASE58_10, upper)
+            let (sum, nl) = mul_add_u64(mid, BASE58_10, lower)
             limbs[i] = sum
-            carry = int.wrapping_add(
-                hi,
-                if sum < lo {
-                    1u64
-                } else {
-                    0u64
-                },
-            )
+            upper = nu
+            lower = nl
         }
-        if carry != 0 {
-            limbs[limb_len] = carry
+        let (low, top) = append_ten(upper, lower)
+        if top != 0 || low != 0 {
+            limbs[limb_len] = low
             limb_len += 1
+            if top != 0 {
+                limbs[limb_len] = top
+                limb_len += 1
+            }
         }
+        pos += 20
     }
     Ok(emit_limbs_to_bytes(inline.as_list(limbs), limb_len, zeros))
 }
@@ -482,7 +1258,8 @@ fn decode_large(raw: Bytes, zeros: u64, n: u64, lut: Inline[u8, 256]) -> Result[
         pos += 1
     }
     if (n - pos) % 20 != 0 {
-        let Some(d) = read_ten(raw, pos, lut) else {
+        let d = read_ten(raw, pos, lut)
+        if d == INVALID_TEN {
             return Error(InvalidDigit())
         }
         let (low, top) = append_ten(head, d)
@@ -495,37 +1272,23 @@ fn decode_large(raw: Bytes, zeros: u64, n: u64, lut: Inline[u8, 256]) -> Result[
         list.push(mut limbs, head)
     }
     while pos < n {
-        let Some(a) = read_ten(raw, pos, lut) else {
+        let a = read_ten(raw, pos, lut)
+        if a == INVALID_TEN {
             return Error(InvalidDigit())
         }
-        let Some(b) = read_ten(raw, pos + 10, lut) else {
+        let b = read_ten(raw, pos + 10, lut)
+        if b == INVALID_TEN {
             return Error(InvalidDigit())
         }
         // Fuse two successive multiplications by 58^10, carrying each independently.
         let mut upper = a
         let mut lower = b
         for i in 0u64 .. list.len(limbs) {
-            let (hi, lo) = int.mul_wide(limbs[i], BASE58_10)
-            let mid = int.wrapping_add(lo, upper)
-            upper = int.wrapping_add(
-                hi,
-                if mid < lo {
-                    1u64
-                } else {
-                    0u64
-                },
-            )
-            let (hi2, lo2) = int.mul_wide(mid, BASE58_10)
-            let sum = int.wrapping_add(lo2, lower)
-            lower = int.wrapping_add(
-                hi2,
-                if sum < lo2 {
-                    1u64
-                } else {
-                    0u64
-                },
-            )
+            let (mid, nu) = mul_add_u64(limbs[i], BASE58_10, upper)
+            let (sum, nl) = mul_add_u64(mid, BASE58_10, lower)
             limbs[i] = sum
+            upper = nu
+            lower = nl
         }
         let (low, top) = append_ten(upper, lower)
         if top != 0 || low != 0 {
@@ -539,6 +1302,17 @@ fn decode_large(raw: Bytes, zeros: u64, n: u64, lut: Inline[u8, 256]) -> Result[
     Ok(emit_limbs_to_bytes(limbs, list.len(limbs), zeros))
 }
 
+fn decode_with(raw: Bytes, zeros: u64, n: u64, lut: Inline[u8, 256]) -> Result[Bytes, Error] {
+    let count = n - zeros
+    if count <= 44 {
+        decode_u256(raw, zeros, n, lut)
+    } else if count <= 240 {
+        decode_small(raw, zeros, n, lut)
+    } else {
+        decode_large(raw, zeros, n, lut)
+    }
+}
+
 pub fn decode(text: String, kind: Alphabet) -> Result[Bytes, Error] {
     let raw = string.as_bytes(text)
     let n = list.len(raw)
@@ -549,13 +1323,8 @@ pub fn decode(text: String, kind: Alphabet) -> Result[Bytes, Error] {
     if zeros == n {
         return Ok(list.filled(zeros, 0u8))
     }
-    let lut = match kind {
-        Bitcoin => BITCOIN_DECODE,
-        Flickr => FLICKR_DECODE,
-    }
-    if n - zeros <= 240 {
-        decode_small(raw, zeros, n, lut)
-    } else {
-        decode_large(raw, zeros, n, lut)
+    match kind {
+        Bitcoin => decode_with(raw, zeros, n, BITCOIN_DECODE),
+        Flickr => decode_with(raw, zeros, n, FLICKR_DECODE),
     }
 }

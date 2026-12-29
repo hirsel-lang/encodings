@@ -842,6 +842,60 @@ fn base58_decode_group_boundaries() -> Result[(), ()] {
     Ok(())
 }
 
+@test
+fn base58_fixed_width_cutovers_and_read_ten_offsets() -> Result[(), ()] {
+    let btc = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    let flk = b"123456789abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ"
+    // Cutovers around 20, 32, and 64 non-zero bytes, with all-0xff, power-of-two, and leading zeros.
+    for n in [1u64, 7u64, 8u64, 19u64, 20u64, 21u64, 31u64, 32u64, 33u64, 63u64, 64u64, 65u64] {
+        for z in [0u64, 1u64, 3u64] {
+            let mut full = list.filled(z, 0u8)
+            list.append(mut full, list.filled(n, 0xffu8))
+            let eb = base58.encode(full, base58.Bitcoin)
+            assert(eb == ref_base58_encode(full, btc))
+            assert(base58.decode(eb, base58.Bitcoin) == Ok(clone(full)))
+            let ef = base58.encode(full, base58.Flickr)
+            assert(ef == ref_base58_encode(full, flk))
+            assert(base58.decode(ef, base58.Flickr) == Ok(take full))
+
+            let mut p2 = list.filled(z, 0u8)
+            list.push(mut p2, 1u8)
+            if n > 1 {
+                list.append(mut p2, list.filled(n - 1, 0u8))
+            }
+            let e2 = base58.encode(p2, base58.Bitcoin)
+            assert(e2 == ref_base58_encode(p2, btc))
+            assert(base58.decode(e2, base58.Bitcoin) == Ok(take p2))
+        }
+    }
+    // Maximum-carry decode across 44-digit (5-limb scalar) and 88-digit boundaries.
+    for n in [1u64, 10u64, 20u64, 28u64, 40u64, 43u64, 44u64, 45u64, 87u64, 88u64, 89u64] {
+        let text = times("z", n)
+        let want = result.unwrap(ref_base58_decode(text, btc))
+        assert(base58.decode(text, base58.Bitcoin) == Ok(clone(want)))
+        assert(base58.encode(want, base58.Bitcoin) == text)
+        let want_f = result.unwrap(ref_base58_decode(text, flk))
+        assert(base58.decode(text, base58.Flickr) == Ok(clone(want_f)))
+        assert(base58.encode(want_f, base58.Flickr) == text)
+    }
+    // Every offset 0..9 within a 10-digit group in decode_u256, decode_small, and decode_large.
+    for base_len in [20u64, 44u64, 88u64, 260u64] {
+        for off in 0u64 .. 10 {
+            let pos = if base_len >= 20 {
+                10 + off
+            } else {
+                off
+            }
+            let mut bad = times("2", pos)
+            string.push(mut bad, "0")
+            string.push(mut bad, times("z", base_len - pos - 1))
+            assert(base58.decode(bad, base58.Bitcoin) == Error(base58.InvalidDigit()))
+            assert(base58.decode(bad, base58.Flickr) == Error(base58.InvalidDigit()))
+        }
+    }
+    Ok(())
+}
+
 fn ref_base85_encode(data: Bytes, adobe: bool, framed: bool) -> String {
     let table =
         b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#"
