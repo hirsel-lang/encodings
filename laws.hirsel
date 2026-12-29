@@ -868,6 +868,19 @@ fn base58_fixed_width_cutovers_and_read_ten_offsets() -> Result[(), ()] {
             assert(base58.decode(e2, base58.Bitcoin) == Ok(take p2))
         }
     }
+    // Every count of zero bytes, so zero digits fall short of, meet and exceed the prefix.
+    for width in [20u64, 21u64, 32u64, 33u64, 64u64, 90u64] {
+        for z in 0u64 .. width {
+            for lead in [1u8, 0xffu8] {
+                let mut data = list.filled(z, 0u8)
+                list.push(mut data, lead)
+                list.append(mut data, prng_bytes(8000 + z, width - z - 1))
+                let text = base58.encode(data, base58.Bitcoin)
+                assert(text == ref_base58_encode(data, btc))
+                assert(base58.decode(text, base58.Bitcoin) == Ok(clone(data)))
+            }
+        }
+    }
     // Maximum-carry decode across 44-digit (5-limb scalar) and 88-digit boundaries.
     for n in [1u64, 10u64, 20u64, 28u64, 40u64, 43u64, 44u64, 45u64, 87u64, 88u64, 89u64] {
         let text = times("z", n)
