@@ -83,28 +83,14 @@ fn crockford_aliases_preserve_padding_rules() -> Result[(), ()] {
 fn bitcoin(hex: String, expected: String) {
     let data = unhex(hex)
     assert(base58.encode(data, base58.Bitcoin) == expected)
+    let mut after: Bytes = [b':']
+    base58.encode_into(data, base58.Bitcoin, mut after)
+    assert(list.slice(after, 0, 1) == b":")
+    assert(list.slice(after, 1, list.len(after)) == string.as_bytes(expected))
     assert(result.unwrap(base58.decode(expected, base58.Bitcoin)) == data)
 }
 
 @test
-fn base58_encode_into_appends_exactly() -> Result[(), ()] {
-    for (
-        data,
-        kind,
-    ) in [
-        (b"", base58.Bitcoin),
-        (b"\0\0abc", base58.Bitcoin),
-        (b"The quick brown fox jumps over the lazy dog", base58.Flickr),
-    ] {
-        let expected = base58.encode(data, kind)
-        let mut out: Bytes = [b'p', b'r', b'e', b':']
-        base58.encode_into(data, kind, mut out)
-        assert(list.slice(out, 0, 4) == b"pre:")
-        assert(list.slice(out, 4, list.len(out)) == string.as_bytes(expected))
-    }
-    Ok(())
-}
-
 fn bitcoin_core_base58() -> Result[(), ()] {
     bitcoin("", "")
     bitcoin("61", "2g")

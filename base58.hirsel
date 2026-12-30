@@ -215,42 +215,8 @@ fn five_digits(x: u32, lut: Inline[u8, 58], pair: Inline[u16, 3364]) -> u64 noal
     d0 | (d12 << 8) | (d34 << 24)
 }
 
-/// Text of a nonzero number in base 58^5, at most 18 limbs, after `zeros` ones.
-fn emit_base58_5_limbs(
-    limbs: List[u32],
-    zeros: u64,
-    lut: Inline[u8, 58],
-    pair: Inline[u16, 3364],
-) -> String {
-    // Every limb has a fixed place. The three spare bytes of a write are overwritten next.
-    let mut digits: Inline[u8, 96] = [0; 96]
-    let mut end = 0u64
-    for x in limbs {
-        inline.set_word_le(mut digits, end, five_digits(x, lut, pair))
-        end += 5
-    }
-    let ones: Simd[u8, 16] = simd.splat(b'1')
-    let mut first = 0u64
-    while first < end {
-        let same = simd.bitmask(simd.eq((inline.lanes(digits, first) : Simd[u8, 16]), ones))
-        if same != 0xFFFF {
-            first += int.widen(int.trailing_ones(same))
-            break
-        }
-        first += 16
-    }
-    // A leading zero digit is also a one, so the prefix is usually there already.
-    let start = int.saturating_sub(first, zeros)
-    let missing = zeros - (first - start)
-    let mut out: Bytes = list.with_capacity(missing + (end - start))
-    if missing > 0 {
-        list.fill(mut out, missing, b'1')
-    }
-    let _ = bytebuf.append_inline(mut out, digits, start, end)
-    result.unwrap(string.from_utf8(take out))
-}
-
-fn emit_base58_5_limbs_into(
+/// Appends the text of a nonzero number in base 58^5, at most 18 limbs, after `zeros` ones.
+fn append_limbs(
     limbs: List[u32],
     zeros: u64,
     lut: Inline[u8, 58],
@@ -277,6 +243,7 @@ fn emit_base58_5_limbs_into(
     // A leading zero digit is also a one, so the prefix is usually there already.
     let start = int.saturating_sub(first, zeros)
     let missing = zeros - (first - start)
+    list.reserve(mut out, missing + (end - start))
     if missing > 0 {
         list.fill(mut out, missing, b'1')
     }
@@ -387,7 +354,7 @@ fn encode_u256(
         let l3: u32 = int.truncate(c4)
 
         let limbs: Inline[u32, 6] = [l3, l4, l5, l6, l7, l8]
-        emit_base58_5_limbs_into(inline.as_list(limbs), zeros, lut, pair, mut out)
+        append_limbs(inline.as_list(limbs), zeros, lut, pair, mut out)
         return
     }
 
@@ -462,7 +429,7 @@ fn encode_u256(
     let l0: u32 = int.truncate(c1)
 
     let limbs: Inline[u32, 9] = [l0, l1, l2, l3, l4, l5, l6, l7, l8]
-    emit_base58_5_limbs_into(inline.as_list(limbs), zeros, lut, pair, mut out)
+    append_limbs(inline.as_list(limbs), zeros, lut, pair, mut out)
 }
 
 // Convert 33..64 big-endian bytes directly to 18 base-58^5 limbs.
@@ -794,10 +761,10 @@ fn encode_u512(
         u32,
         18,
     ] = [l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12, l13, l14, l15, l16, l17]
-    emit_base58_5_limbs_into(inline.as_list(limbs), zeros, lut, pair, mut out)
+    append_limbs(inline.as_list(limbs), zeros, lut, pair, mut out)
 }
 
-fn emit_limbs_to_string_into(
+fn append_long_limbs(
     limbs: List[u64],
     limb_len: u64,
     zeros: u64,
@@ -815,6 +782,7 @@ fn emit_limbs_to_string_into(
         v = q
     }
     let top_len = 10 - start
+    list.reserve(mut out, zeros + top_len + (limb_len - 1) * 10)
     if zeros > 0 {
         list.fill(mut out, zeros, b'1')
     }
@@ -912,7 +880,7 @@ fn encode_small(
         }
         pos += 14
     }
-    emit_limbs_to_string_into(inline.as_list(limbs), limb_len, zeros, lut, pair, mut out)
+    append_long_limbs(inline.as_list(limbs), limb_len, zeros, lut, pair, mut out)
 }
 
 fn encode_large(
@@ -958,7 +926,7 @@ fn encode_large(
         }
         pos += 14
     }
-    emit_limbs_to_string_into(limbs, list.len(limbs), zeros, lut, pair, mut out)
+    append_long_limbs(limbs, list.len(limbs), zeros, lut, pair, mut out)
 }
 
 fn encode_with(
