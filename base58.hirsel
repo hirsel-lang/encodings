@@ -250,6 +250,39 @@ fn emit_base58_5_limbs(
     result.unwrap(string.from_utf8(take out))
 }
 
+fn emit_base58_5_limbs_into(
+    limbs: List[u32],
+    zeros: u64,
+    lut: Inline[u8, 58],
+    pair: Inline[u16, 3364],
+    mut out: Bytes,
+) {
+    // Every limb has a fixed place. The three spare bytes of a write are overwritten next.
+    let mut digits: Inline[u8, 96] = [0; 96]
+    let mut end = 0u64
+    for x in limbs {
+        inline.set_word_le(mut digits, end, five_digits(x, lut, pair))
+        end += 5
+    }
+    let ones: Simd[u8, 16] = simd.splat(b'1')
+    let mut first = 0u64
+    while first < end {
+        let same = simd.bitmask(simd.eq((inline.lanes(digits, first) : Simd[u8, 16]), ones))
+        if same != 0xFFFF {
+            first += int.widen(int.trailing_ones(same))
+            break
+        }
+        first += 16
+    }
+    // A leading zero digit is also a one, so the prefix is usually there already.
+    let start = int.saturating_sub(first, zeros)
+    let missing = zeros - (first - start)
+    if missing > 0 {
+        list.fill(mut out, missing, b'1')
+    }
+    let _ = bytebuf.append_inline(mut out, digits, start, end)
+}
+
 fn load_be_tail(data: Bytes, start: u64, end: u64) -> u64 noalloc {
     let mut acc = 0u64
     let mut p = start
@@ -306,7 +339,8 @@ fn encode_u256(
     n: u64,
     lut: Inline[u8, 58],
     pair: Inline[u16, 3364],
-) -> String {
+    mut out: Bytes,
+) {
     let (w0, w1, w2, w3) = load_be_u256(data, zeros, n)
     let b0 = w0 >> 32
     let b1 = w0 & 0xffffffff
@@ -353,7 +387,8 @@ fn encode_u256(
         let l3: u32 = int.truncate(c4)
 
         let limbs: Inline[u32, 6] = [l3, l4, l5, l6, l7, l8]
-        return emit_base58_5_limbs(inline.as_list(limbs), zeros, lut, pair)
+        emit_base58_5_limbs_into(inline.as_list(limbs), zeros, lut, pair, mut out)
+        return
     }
 
     let t8 = int.wrapping_add(
@@ -427,7 +462,7 @@ fn encode_u256(
     let l0: u32 = int.truncate(c1)
 
     let limbs: Inline[u32, 9] = [l0, l1, l2, l3, l4, l5, l6, l7, l8]
-    emit_base58_5_limbs(inline.as_list(limbs), zeros, lut, pair)
+    emit_base58_5_limbs_into(inline.as_list(limbs), zeros, lut, pair, mut out)
 }
 
 // Convert 33..64 big-endian bytes directly to 18 base-58^5 limbs.
@@ -438,7 +473,8 @@ fn encode_u512(
     n: u64,
     lut: Inline[u8, 58],
     pair: Inline[u16, 3364],
-) -> String {
+    mut out: Bytes,
+) {
     let (w0, w1, w2, w3) = load_be_u256(data, zeros, n - 32)
     let w4: u64 = list.word_be(data, n - 32)
     let w5: u64 = list.word_be(data, n - 24)
@@ -758,16 +794,17 @@ fn encode_u512(
         u32,
         18,
     ] = [l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12, l13, l14, l15, l16, l17]
-    emit_base58_5_limbs(inline.as_list(limbs), zeros, lut, pair)
+    emit_base58_5_limbs_into(inline.as_list(limbs), zeros, lut, pair, mut out)
 }
 
-fn emit_limbs_to_string(
+fn emit_limbs_to_string_into(
     limbs: List[u64],
     limb_len: u64,
     zeros: u64,
     lut: Inline[u8, 58],
     pair: Inline[u16, 3364],
-) -> String {
+    mut out: Bytes,
+) {
     let mut top_buf: Inline[u8, 10] = [0; 10]
     let mut v = limbs[limb_len - 1]
     let mut start = 10u64
@@ -778,8 +815,6 @@ fn emit_limbs_to_string(
         v = q
     }
     let top_len = 10 - start
-    let out_len = zeros + top_len + (limb_len - 1) * 10
-    let mut out: Bytes = list.with_capacity(out_len)
     if zeros > 0 {
         list.fill(mut out, zeros, b'1')
     }
@@ -794,7 +829,6 @@ fn emit_limbs_to_string(
         let lo = int.wrapping_sub(limb, int.wrapping_mul(hi, BASE58_5))
         put_10_digits(mut out, lut, pair, int.truncate(hi), int.truncate(lo))
     }
-    result.unwrap(string.from_utf8(take out))
 }
 
 fn leading_bytes(data: Bytes, zeros: u64, count: u64) -> (u64, u64) noalloc {
@@ -836,7 +870,8 @@ fn encode_small(
     n: u64,
     lut: Inline[u8, 58],
     pair: Inline[u16, 3364],
-) -> String {
+    mut out: Bytes,
+) {
     let count = n - zeros
     let mut limbs: Inline[u64, 24] = [0; 24]
     let mut limb_len = 1u64
@@ -877,7 +912,7 @@ fn encode_small(
         }
         pos += 14
     }
-    emit_limbs_to_string(inline.as_list(limbs), limb_len, zeros, lut, pair)
+    emit_limbs_to_string_into(inline.as_list(limbs), limb_len, zeros, lut, pair, mut out)
 }
 
 fn encode_large(
@@ -886,7 +921,8 @@ fn encode_large(
     n: u64,
     lut: Inline[u8, 58],
     pair: Inline[u16, 3364],
-) -> String {
+    mut out: Bytes,
+) {
     let count = n - zeros
     let mut limbs: List[u64] = list.with_capacity(count / 7 + 2)
     let (start, head) = leading_bytes(data, zeros, count)
@@ -922,7 +958,7 @@ fn encode_large(
         }
         pos += 14
     }
-    emit_limbs_to_string(limbs, list.len(limbs), zeros, lut, pair)
+    emit_limbs_to_string_into(limbs, list.len(limbs), zeros, lut, pair, mut out)
 }
 
 fn encode_with(
@@ -931,16 +967,17 @@ fn encode_with(
     n: u64,
     lut: Inline[u8, 58],
     pair: Inline[u16, 3364],
-) -> String {
+    mut out: Bytes,
+) {
     let count = n - zeros
     if count <= 32 {
-        encode_u256(data, zeros, n, lut, pair)
+        encode_u256(data, zeros, n, lut, pair, mut out)
     } else if count <= 64 {
-        encode_u512(data, zeros, n, lut, pair)
+        encode_u512(data, zeros, n, lut, pair, mut out)
     } else if count <= 160 {
-        encode_small(data, zeros, n, lut, pair)
+        encode_small(data, zeros, n, lut, pair, mut out)
     } else {
-        encode_large(data, zeros, n, lut, pair)
+        encode_large(data, zeros, n, lut, pair, mut out)
     }
 }
 
@@ -961,24 +998,22 @@ fn leading_zero_bytes(data: Bytes) -> u64 noalloc {
 }
 
 pub fn encode(data: Bytes, kind: Alphabet) -> String {
+    let mut out: Bytes = list.new()
+    encode_into(data, kind, mut out)
+    result.unwrap(string.from_utf8(take out))
+}
+
+pub fn encode_into(data: Bytes, kind: Alphabet, mut out: Bytes) {
     let n = list.len(data)
     let zeros = leading_zero_bytes(data)
     if zeros == n {
-        let mut out = string.with_capacity(zeros)
-        string.push_fill(mut out, '1', zeros)
-        return take out
+        list.fill(mut out, zeros, b'1')
+        return
     }
     match kind {
-        Bitcoin => encode_with(data, zeros, n, BITCOIN_BYTES, BITCOIN_PAIR),
-        Flickr => encode_with(data, zeros, n, FLICKR_BYTES, FLICKR_PAIR),
+        Bitcoin => encode_with(data, zeros, n, BITCOIN_BYTES, BITCOIN_PAIR, mut out),
+        Flickr => encode_with(data, zeros, n, FLICKR_BYTES, FLICKR_PAIR, mut out),
     }
-}
-
-/// Appends the Base58 encoding to a caller-owned byte buffer.
-/// The appended bytes are ASCII and match `encode` exactly.
-pub fn encode_into(data: Bytes, kind: Alphabet, mut out: Bytes) {
-    let encoded = encode(data, kind)
-    list.append(mut out, string.as_bytes(encoded))
 }
 
 fn emit_limbs_to_bytes(limbs: List[u64], limb_len: u64, zeros: u64) -> Bytes {
