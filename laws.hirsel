@@ -87,6 +87,24 @@ fn bitcoin(hex: String, expected: String) {
 }
 
 @test
+fn base58_encode_into_appends_exactly() -> Result[(), ()] {
+    for (
+        data,
+        kind,
+    ) in [
+        (b"", base58.Bitcoin),
+        (b"\0\0abc", base58.Bitcoin),
+        (b"The quick brown fox jumps over the lazy dog", base58.Flickr),
+    ] {
+        let expected = base58.encode(data, kind)
+        let mut out: Bytes = [b'p', b'r', b'e', b':']
+        base58.encode_into(data, kind, mut out)
+        assert(list.slice(out, 0, 4) == b"pre:")
+        assert(list.slice(out, 4, list.len(out)) == string.as_bytes(expected))
+    }
+    Ok(())
+}
+
 fn bitcoin_core_base58() -> Result[(), ()] {
     bitcoin("", "")
     bitcoin("61", "2g")
