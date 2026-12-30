@@ -974,6 +974,13 @@ pub fn encode(data: Bytes, kind: Alphabet) -> String {
     }
 }
 
+/// Appends the Base58 encoding to a caller-owned byte buffer.
+/// The appended bytes are ASCII and match `encode` exactly.
+pub fn encode_into(data: Bytes, kind: Alphabet, mut out: Bytes) {
+    let encoded = encode(data, kind)
+    list.append(mut out, string.as_bytes(encoded))
+}
+
 fn emit_limbs_to_bytes(limbs: List[u64], limb_len: u64, zeros: u64) -> Bytes {
     let top = limbs[limb_len - 1]
     let top_bits: u64 = 64 - int.widen(int.leading_zeros(top))
