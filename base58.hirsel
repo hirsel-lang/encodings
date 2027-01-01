@@ -206,33 +206,24 @@ fn put_10_digits(mut out: Bytes, lut: Inline[u8, 58], pair: Inline[u16, 3364], h
     list.put_word_le(mut out, pair[int.widen(llo2)])
 }
 
-/// Five digits of x < 58^5, first digit in the low byte.
-fn five_digits(x: u32, lut: Inline[u8, 58], pair: Inline[u16, 3364]) -> u64 noalloc {
-    let high = x / BASE58_2
-    let d0: u64 = int.widen(lut[int.widen(high / BASE58_2)])
-    let d12: u64 = int.widen(pair[int.widen(high % BASE58_2)])
-    let d34: u64 = int.widen(pair[int.widen(x % BASE58_2)])
-    d0 | (d12 << 8) | (d34 << 24)
-}
-
-/// Appends the text of a nonzero number in base 58^5, at most 18 limbs, after `zeros` ones.
-fn append_limbs(
-    limbs: List[u32],
-    zeros: u64,
+fn write_five(
+    mut digits: Inline[u8, 96],
+    at: u64,
+    x: u32,
     lut: Inline[u8, 58],
     pair: Inline[u16, 3364],
-    mut out: Bytes,
-) {
-    // Every limb has a fixed place. The three spare bytes of a write are overwritten next.
-    let mut digits: Inline[u8, 96] = [0; 96]
-    let mut end = 0u64
-    for x in limbs {
-        inline.set_word_le(mut digits, end, five_digits(x, lut, pair))
-        end += 5
-    }
+) noalloc {
+    let high = x / BASE58_2
+    digits[at] = lut[int.widen(high / BASE58_2)]
+    inline.set_word_le(mut digits, at + 1, pair[int.widen(high % BASE58_2)])
+    inline.set_word_le(mut digits, at + 3, pair[int.widen(x % BASE58_2)])
+}
+
+fn emit_digits(digits: Inline[u8, 96], end: u64, zeros: u64, mut out: Bytes) {
+    // All-zero inputs return before conversion, so at least one digit differs.
     let ones: Simd[u8, 16] = simd.splat(b'1')
     let mut first = 0u64
-    while first < end {
+    loop {
         let same = simd.bitmask(simd.eq((inline.lanes(digits, first) : Simd[u8, 16]), ones))
         if same != 0xFFFF {
             first += int.widen(int.trailing_ones(same))
@@ -241,13 +232,13 @@ fn append_limbs(
         first += 16
     }
     // A leading zero digit is also a one, so the prefix is usually there already.
-    let start = int.saturating_sub(first, zeros)
-    let missing = zeros - (first - start)
-    list.reserve(mut out, missing + (end - start))
-    if missing > 0 {
-        list.fill(mut out, missing, b'1')
+    let start = if zeros > first {
+        list.fill(mut out, zeros - first, b'1')
+        0u64
+    } else {
+        first - zeros
     }
-    let _ = bytebuf.append_inline(mut out, digits, start, end)
+    list.append(mut out, bytebuf.view_inline(digits, start, end))
 }
 
 fn load_be_tail(data: Bytes, start: u64, end: u64) -> u64 noalloc {
@@ -260,16 +251,7 @@ fn load_be_tail(data: Bytes, start: u64, end: u64) -> u64 noalloc {
     acc
 }
 
-fn load_be_u256(data: Bytes, zeros: u64, n: u64) -> (u64, u64, u64, u64) noalloc {
-    // Leading zero bytes add nothing, so whole words may cover them.
-    if n >= 32 {
-        return (
-            list.word_be(data, n - 32),
-            list.word_be(data, n - 24),
-            list.word_be(data, n - 16),
-            list.word_be(data, n - 8),
-        )
-    }
+fn load_be_partial(data: Bytes, zeros: u64, n: u64) -> (u64, u64, u64, u64) noalloc {
     if n == 20 {
         let hi: u32 = list.word_be(data, 0)
         return (0, int.widen(hi), list.word_be(data, 4), list.word_be(data, 12))
@@ -303,12 +285,21 @@ fn load_be_u256(data: Bytes, zeros: u64, n: u64) -> (u64, u64, u64, u64) noalloc
 fn encode_u256(
     data: Bytes,
     zeros: u64,
-    n: u64,
     lut: Inline[u8, 58],
     pair: Inline[u16, 3364],
     mut out: Bytes,
 ) {
-    let (w0, w1, w2, w3) = load_be_u256(data, zeros, n)
+    let n = list.len(data)
+    let (w0, w1, w2, w3) = if n >= 32 {
+        (
+            (list.word_be(data, n - 32) : u64),
+            (list.word_be(data, n - 24) : u64),
+            (list.word_be(data, n - 16) : u64),
+            (list.word_be(data, n - 8) : u64),
+        )
+    } else {
+        load_be_partial(data, zeros, n)
+    }
     let b0 = w0 >> 32
     let b1 = w0 & 0xffffffff
     let b2 = w1 >> 32
@@ -337,6 +328,7 @@ fn encode_u256(
         let t5 = int.wrapping_add(int.wrapping_mul(b3, 324463681), int.wrapping_mul(b4, 280))
         let t4 = int.wrapping_mul(b3, 1833)
 
+        let mut digits: Inline[u8, 96] = [0; 96]
         let c8 = t8 / BASE58_5
         let l8: u32 = int.truncate(int.wrapping_sub(t8, int.wrapping_mul(c8, BASE58_5)))
         let s7 = int.wrapping_add(t7, c8)
@@ -352,9 +344,13 @@ fn encode_u256(
         let c4 = s4 / BASE58_5
         let l4: u32 = int.truncate(int.wrapping_sub(s4, int.wrapping_mul(c4, BASE58_5)))
         let l3: u32 = int.truncate(c4)
-
-        let limbs: Inline[u32, 6] = [l3, l4, l5, l6, l7, l8]
-        append_limbs(inline.as_list(limbs), zeros, lut, pair, mut out)
+        write_five(mut digits, 0, l3, lut, pair)
+        write_five(mut digits, 5, l4, lut, pair)
+        write_five(mut digits, 10, l5, lut, pair)
+        write_five(mut digits, 15, l6, lut, pair)
+        write_five(mut digits, 20, l7, lut, pair)
+        write_five(mut digits, 25, l8, lut, pair)
+        emit_digits(digits, 30, zeros, mut out)
         return
     }
 
@@ -403,6 +399,7 @@ fn encode_u256(
     let t2 = int.wrapping_add(int.wrapping_mul(b0, 77223048), int.wrapping_mul(b1, 78508))
     let t1 = int.wrapping_mul(b0, 513735)
 
+    let mut digits: Inline[u8, 96] = [0; 96]
     let c8 = t8 / BASE58_5
     let l8: u32 = int.truncate(int.wrapping_sub(t8, int.wrapping_mul(c8, BASE58_5)))
     let s7 = int.wrapping_add(t7, c8)
@@ -427,9 +424,16 @@ fn encode_u256(
     let c1 = s1 / BASE58_5
     let l1: u32 = int.truncate(int.wrapping_sub(s1, int.wrapping_mul(c1, BASE58_5)))
     let l0: u32 = int.truncate(c1)
-
-    let limbs: Inline[u32, 9] = [l0, l1, l2, l3, l4, l5, l6, l7, l8]
-    append_limbs(inline.as_list(limbs), zeros, lut, pair, mut out)
+    write_five(mut digits, 0, l0, lut, pair)
+    write_five(mut digits, 5, l1, lut, pair)
+    write_five(mut digits, 10, l2, lut, pair)
+    write_five(mut digits, 15, l3, lut, pair)
+    write_five(mut digits, 20, l4, lut, pair)
+    write_five(mut digits, 25, l5, lut, pair)
+    write_five(mut digits, 30, l6, lut, pair)
+    write_five(mut digits, 35, l7, lut, pair)
+    write_five(mut digits, 40, l8, lut, pair)
+    emit_digits(digits, 45, zeros, mut out)
 }
 
 // Convert 33..64 big-endian bytes directly to 18 base-58^5 limbs.
@@ -437,12 +441,21 @@ fn encode_u256(
 fn encode_u512(
     data: Bytes,
     zeros: u64,
-    n: u64,
     lut: Inline[u8, 58],
     pair: Inline[u16, 3364],
     mut out: Bytes,
 ) {
-    let (w0, w1, w2, w3) = load_be_u256(data, zeros, n - 32)
+    let n = list.len(data)
+    let (w0, w1, w2, w3) = if n >= 64 {
+        (
+            (list.word_be(data, n - 64) : u64),
+            (list.word_be(data, n - 56) : u64),
+            (list.word_be(data, n - 48) : u64),
+            (list.word_be(data, n - 40) : u64),
+        )
+    } else {
+        load_be_partial(data, zeros, n - 32)
+    }
     let w4: u64 = list.word_be(data, n - 32)
     let w5: u64 = list.word_be(data, n - 24)
     let w6: u64 = list.word_be(data, n - 16)
@@ -705,6 +718,7 @@ fn encode_u512(
     let t2 = int.wrapping_add(int.wrapping_mul(b0, 149457141), int.wrapping_mul(b1, 402))
     let t1 = int.wrapping_mul(b0, 2631)
 
+    let mut digits: Inline[u8, 96] = [0; 96]
     let c17 = t17 / BASE58_5
     let l17: u32 = int.truncate(int.wrapping_sub(t17, int.wrapping_mul(c17, BASE58_5)))
     let s16 = int.wrapping_add(t16, c17)
@@ -756,12 +770,25 @@ fn encode_u512(
     let c1 = s1 / BASE58_5
     let l1: u32 = int.truncate(int.wrapping_sub(s1, int.wrapping_mul(c1, BASE58_5)))
     let l0: u32 = int.truncate(c1)
-
-    let limbs: Inline[
-        u32,
-        18,
-    ] = [l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12, l13, l14, l15, l16, l17]
-    append_limbs(inline.as_list(limbs), zeros, lut, pair, mut out)
+    write_five(mut digits, 0, l0, lut, pair)
+    write_five(mut digits, 5, l1, lut, pair)
+    write_five(mut digits, 10, l2, lut, pair)
+    write_five(mut digits, 15, l3, lut, pair)
+    write_five(mut digits, 20, l4, lut, pair)
+    write_five(mut digits, 25, l5, lut, pair)
+    write_five(mut digits, 30, l6, lut, pair)
+    write_five(mut digits, 35, l7, lut, pair)
+    write_five(mut digits, 40, l8, lut, pair)
+    write_five(mut digits, 45, l9, lut, pair)
+    write_five(mut digits, 50, l10, lut, pair)
+    write_five(mut digits, 55, l11, lut, pair)
+    write_five(mut digits, 60, l12, lut, pair)
+    write_five(mut digits, 65, l13, lut, pair)
+    write_five(mut digits, 70, l14, lut, pair)
+    write_five(mut digits, 75, l15, lut, pair)
+    write_five(mut digits, 80, l16, lut, pair)
+    write_five(mut digits, 85, l17, lut, pair)
+    emit_digits(digits, 90, zeros, mut out)
 }
 
 fn append_long_limbs(
@@ -939,9 +966,9 @@ fn encode_with(
 ) {
     let count = n - zeros
     if count <= 32 {
-        encode_u256(data, zeros, n, lut, pair, mut out)
+        encode_u256(data, zeros, lut, pair, mut out)
     } else if count <= 64 {
-        encode_u512(data, zeros, n, lut, pair, mut out)
+        encode_u512(data, zeros, lut, pair, mut out)
     } else if count <= 160 {
         encode_small(data, zeros, n, lut, pair, mut out)
     } else {
@@ -966,7 +993,13 @@ fn leading_zero_bytes(data: Bytes) -> u64 noalloc {
 }
 
 pub fn encode(data: Bytes, kind: Alphabet) -> String {
-    let mut out: Bytes = list.new()
+    let n = list.len(data)
+    let mut out: Bytes = if n <= 64 {
+        // Eight bytes fit in eleven digits, including any leading zero bytes.
+        list.with_capacity((n * 11 + 7) / 8)
+    } else {
+        list.new()
+    }
     encode_into(data, kind, mut out)
     result.unwrap(string.from_utf8(take out))
 }

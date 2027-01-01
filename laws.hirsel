@@ -90,6 +90,48 @@ fn bitcoin(hex: String, expected: String) {
     assert(result.unwrap(base58.decode(expected, base58.Bitcoin)) == data)
 }
 
+fn base58_append_oracle(data: Bytes) {
+    for (
+        kind,
+        table,
+    ) in [
+        (base58.Bitcoin, b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"),
+        (base58.Flickr, b"123456789abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ"),
+    ] {
+        let expected = ref_base58_encode(data, table)
+        assert(base58.encode(data, kind) == expected)
+        let size = string.byte_len(expected)
+        for spare in [0u64, int.saturating_sub(size, 1), size, size + 1] {
+            let mut out: Bytes = list.with_capacity(4 + spare)
+            list.append(mut out, b"pre:")
+            base58.encode_into(data, kind, mut out)
+            assert(list.slice(out, 0, 4) == b"pre:")
+            assert(list.slice(out, 4, list.len(out)) == string.as_bytes(expected))
+        }
+    }
+}
+
+@test
+fn base58_encode_into_appends_exactly() -> Result[(), ()] {
+    base58_append_oracle(b"")
+    base58_append_oracle(b"\0\0abc")
+    base58_append_oracle(b"The quick brown fox jumps over the lazy dog")
+    for zeros in [0u64, 1u64, 7u64, 37u64, 97u64] {
+        let mut data = list.filled(zeros, 0u8)
+        base58_append_oracle(data)
+        for _ in 0u64 .. 65 {
+            list.push(mut data, 0xffu8)
+            base58_append_oracle(data)
+        }
+        for n in [159u64, 160u64, 161u64, 256u64] {
+            let mut long = list.filled(zeros, 0u8)
+            list.append(mut long, prng_bytes(9200 + n, n))
+            base58_append_oracle(long)
+        }
+    }
+    Ok(())
+}
+
 @test
 fn bitcoin_core_base58() -> Result[(), ()] {
     bitcoin("", "")

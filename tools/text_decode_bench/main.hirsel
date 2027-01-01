@@ -135,7 +135,7 @@ fn invalid_pos(data: Bytes, enc: encodings.text.Encoding) -> Result[(u64, u64), 
     }
 }
 
-pub fn main(out: Stdout, err: Stderr, clock: Clock) -> Result[(), Exit] waits {
+pub fn main(out: Stdout, err: Stderr, clock: Clock) -> Result[(), Exit] {
     let line_uni = "SKU-0042\tCaf\u{00e9}\t\u{20ac}12.40\t\u{65e5}\u{672c}\u{8a9e}\t\u{1d11e}\n"
     let utf8_unit = string.as_bytes(line_uni)
     let u16le_unit = encode_utf16(line_uni, true, false)
