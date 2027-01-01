@@ -1017,16 +1017,23 @@ pub fn encode_into(data: Bytes, kind: Alphabet, mut out: Bytes) {
     }
 }
 
-fn emit_limbs_to_bytes(limbs: List[u64], limb_len: u64, zeros: u64) -> Bytes {
+fn append_decoded_space(mut out: Bytes, count: u64) {
+    if list.capacity(out) == 0 {
+        out = list.with_capacity(count)
+    }
+    list.fill(mut out, count, 0u8)
+}
+
+fn emit_limbs_to_bytes(limbs: List[u64], limb_len: u64, zeros: u64, mut out: Bytes) {
     let top = limbs[limb_len - 1]
-    let top_bits: u64 = 64 - int.widen(int.leading_zeros(top))
-    let top_bytes = (top_bits + 7) / 8
+    let skip: u64 = int.widen(int.leading_zeros(top)) / 8
+    let top_bytes = 8 - skip
     let out_len = zeros + (limb_len - 1) * 8 + top_bytes
-    let mut out: Bytes = list.with_capacity(out_len)
-    list.fill(mut out, out_len, 0)
-    let mut dst = zeros + top_bytes
-    if top_bytes == 8 {
-        list.set_word_be(mut out, zeros, top)
+    let start = list.len(out) + zeros
+    append_decoded_space(mut out, out_len)
+    let mut dst = start + top_bytes
+    if limb_len > 1 || top_bytes == 8 {
+        list.set_word_be(mut out, start, top << (skip * 8))
     } else {
         for k in 0u64 .. top_bytes {
             out[dst - 1 - k] = int.truncate(top >> (k * 8))
@@ -1038,7 +1045,6 @@ fn emit_limbs_to_bytes(limbs: List[u64], limb_len: u64, zeros: u64) -> Bytes {
         list.set_word_be(mut out, dst, limbs[idx])
         dst += 8
     }
-    take out
 }
 
 fn read_ten(raw: Bytes, pos: u64, lut: Inline[u8, 256]) -> u64 noalloc {
@@ -1102,7 +1108,13 @@ fn append_ten(x: u64, carry: u64) -> (u64, u64) noalloc {
 }
 
 // Decode up to 44 non-'1' base-58 digits (58^44 < 2^258 < 2^320) entirely in 5 scalar limbs.
-fn decode_u256(raw: Bytes, zeros: u64, n: u64, lut: Inline[u8, 256]) -> Result[Bytes, Error] {
+fn decode_u256(
+    raw: Bytes,
+    zeros: u64,
+    n: u64,
+    lut: Inline[u8, 256],
+    mut out: Bytes,
+) -> Result[(), Error] {
     let mut l0 = 0u64
     let mut l1 = 0u64
     let mut l2 = 0u64
@@ -1175,24 +1187,6 @@ fn decode_u256(raw: Bytes, zeros: u64, n: u64, lut: Inline[u8, 256]) -> Result[B
         l3 = s3
         l4 = k3
     }
-    if l4 == 0 && zeros == 0 {
-        if l3 >= 0x0100000000000000 {
-            let mut out: Bytes = list.with_capacity(32)
-            list.put_word_be(mut out, l3)
-            list.put_word_be(mut out, l2)
-            list.put_word_be(mut out, l1)
-            list.put_word_be(mut out, l0)
-            return Ok(take out)
-        }
-        if l3 == 0 && l2 >= 0x01000000 && l2 <= 0xffffffff {
-            let mut out: Bytes = list.with_capacity(20)
-            let hi: u32 = int.truncate(l2)
-            list.put_word_be(mut out, hi)
-            list.put_word_be(mut out, l1)
-            list.put_word_be(mut out, l0)
-            return Ok(take out)
-        }
-    }
     let limb_len: u64 = if l4 != 0 {
         5
     } else if l3 != 0 {
@@ -1205,10 +1199,17 @@ fn decode_u256(raw: Bytes, zeros: u64, n: u64, lut: Inline[u8, 256]) -> Result[B
         1
     }
     let limbs: Inline[u64, 5] = [l0, l1, l2, l3, l4]
-    Ok(emit_limbs_to_bytes(inline.as_list(limbs), limb_len, zeros))
+    emit_limbs_to_bytes(inline.as_list(limbs), limb_len, zeros, mut out)
+    Ok(())
 }
 
-fn decode_small(raw: Bytes, zeros: u64, n: u64, lut: Inline[u8, 256]) -> Result[Bytes, Error] {
+fn decode_small(
+    raw: Bytes,
+    zeros: u64,
+    n: u64,
+    lut: Inline[u8, 256],
+    mut out: Bytes,
+) -> Result[(), Error] {
     let count = n - zeros
     let mut limbs: Inline[u64, 24] = [0; 24]
     let mut limb_len = 0u64
@@ -1269,10 +1270,17 @@ fn decode_small(raw: Bytes, zeros: u64, n: u64, lut: Inline[u8, 256]) -> Result[
         }
         pos += 20
     }
-    Ok(emit_limbs_to_bytes(inline.as_list(limbs), limb_len, zeros))
+    emit_limbs_to_bytes(inline.as_list(limbs), limb_len, zeros, mut out)
+    Ok(())
 }
 
-fn decode_large(raw: Bytes, zeros: u64, n: u64, lut: Inline[u8, 256]) -> Result[Bytes, Error] {
+fn decode_large(
+    raw: Bytes,
+    zeros: u64,
+    n: u64,
+    lut: Inline[u8, 256],
+    mut out: Bytes,
+) -> Result[(), Error] {
     let count = n - zeros
     let mut limbs: List[u64] = list.with_capacity(count / 10 + 2)
     let mut pos = zeros
@@ -1328,21 +1336,34 @@ fn decode_large(raw: Bytes, zeros: u64, n: u64, lut: Inline[u8, 256]) -> Result[
         }
         pos += 20
     }
-    Ok(emit_limbs_to_bytes(limbs, list.len(limbs), zeros))
+    emit_limbs_to_bytes(limbs, list.len(limbs), zeros, mut out)
+    Ok(())
 }
 
-fn decode_with(raw: Bytes, zeros: u64, n: u64, lut: Inline[u8, 256]) -> Result[Bytes, Error] {
+fn decode_with(
+    raw: Bytes,
+    zeros: u64,
+    n: u64,
+    lut: Inline[u8, 256],
+    mut out: Bytes,
+) -> Result[(), Error] {
     let count = n - zeros
     if count <= 44 {
-        decode_u256(raw, zeros, n, lut)
+        decode_u256(raw, zeros, n, lut, mut out)
     } else if count <= 240 {
-        decode_small(raw, zeros, n, lut)
+        decode_small(raw, zeros, n, lut, mut out)
     } else {
-        decode_large(raw, zeros, n, lut)
+        decode_large(raw, zeros, n, lut, mut out)
     }
 }
 
 pub fn decode(text: String, kind: Alphabet) -> Result[Bytes, Error] {
+    let mut out: Bytes = list.new()
+    decode_into(text, kind, mut out)?
+    Ok(take out)
+}
+
+pub fn decode_into(text: String, kind: Alphabet, mut out: Bytes) -> Result[(), Error] {
     let raw = string.as_bytes(text)
     let n = list.len(raw)
     let mut zeros = 0u64
@@ -1350,10 +1371,11 @@ pub fn decode(text: String, kind: Alphabet) -> Result[Bytes, Error] {
         zeros += 1
     }
     if zeros == n {
-        return Ok(list.filled(zeros, 0u8))
+        append_decoded_space(mut out, zeros)
+        return Ok(())
     }
     match kind {
-        Bitcoin => decode_with(raw, zeros, n, BITCOIN_DECODE),
-        Flickr => decode_with(raw, zeros, n, FLICKR_DECODE),
+        Bitcoin => decode_with(raw, zeros, n, BITCOIN_DECODE, mut out),
+        Flickr => decode_with(raw, zeros, n, FLICKR_DECODE, mut out),
     }
 }

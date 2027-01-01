@@ -111,6 +111,72 @@ fn base58_append_oracle(data: Bytes) {
     }
 }
 
+fn check_base58_decode_into(
+    text: String,
+    kind: base58.Alphabet,
+    want: Result[Bytes, base58.Error],
+) {
+    let size = match want {
+        Ok(data) => list.len(data),
+        Error(_) => 0u64,
+    }
+    let actual_bytes = base58.decode(text, kind)
+    assert(actual_bytes == want)
+    if let Ok(data) = actual_bytes {
+        assert(list.capacity(data) == size)
+    }
+    for spare in [0u64, int.saturating_sub(size, 1), size, size + 1] {
+        let mut out: Bytes = list.with_capacity(4 + spare)
+        list.append(mut out, b"pre:")
+        let capacity = list.capacity(out)
+        let actual = base58.decode_into(text, kind, mut out)
+        match want {
+            Ok(data) => {
+                assert(actual == Ok(()))
+                assert(list.slice(out, 0, 4) == b"pre:")
+                assert(list.slice(out, 4, list.len(out)) == data)
+            },
+            Error(e) => {
+                assert(actual == Error(e))
+                assert(out == b"pre:")
+            },
+        }
+        if size <= capacity - 4 {
+            assert(list.capacity(out) == capacity)
+        }
+    }
+}
+
+@test
+fn base58_decode_into_appends_only_on_success() -> Result[(), ()] {
+    for (
+        kind,
+        table,
+    ) in [
+        (base58.Bitcoin, b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"),
+        (base58.Flickr, b"123456789abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ"),
+    ] {
+        for zeros in [0u64, 1u64, 17u64] {
+            for n in [0u64, 1u64, 8u64, 20u64, 32u64, 33u64, 44u64, 64u64, 175u64, 176u64, 256u64] {
+                let mut data = list.filled(zeros, 0u8)
+                list.append(mut data, list.filled(n, 0xffu8))
+                let text = ref_base58_encode(data, table)
+                check_base58_decode_into(text, kind, Ok(take data))
+            }
+        }
+        for n in [0u64, 9u64, 10u64, 43u64, 44u64, 45u64, 239u64, 240u64, 241u64, 511u64] {
+            let mut text = times("1", 7)
+            string.push(mut text, times("z", n))
+            check_base58_decode_into(text, kind, ref_base58_decode(text, table))
+            for invalid in ["0", " ", "\u{00ff}"] {
+                let bad = "\(text)\(invalid)"
+                check_base58_decode_into(bad, kind, Error(base58.InvalidDigit()))
+            }
+        }
+    }
+    Ok(())
+}
+
 @test
 fn base58_encode_into_appends_exactly() -> Result[(), ()] {
     base58_append_oracle(b"")

@@ -42,8 +42,11 @@ to 1 and O to 0, and optionally skips hyphens. The tail rules still apply.
 
 `base58.encode(data, alphabet)` and `base58.decode(text, alphabet)` take
 `Bitcoin` or `Flickr`. `encode_into(data, alphabet, mut out)` appends the same
-text to a buffer. Each leading zero byte becomes one leading `1`.
-Whitespace and excluded digits are errors. Conversion takes quadratic time
+text to a byte buffer. `decode_into(text, alphabet, mut out)` appends the
+decoded bytes and returns `Ok(())`. It grows the destination only when needed.
+Each leading zero byte becomes one leading `1`. Whitespace and excluded digits
+return `Error(InvalidDigit())` without changing the destination or its capacity.
+Clear the buffer between independent values. Conversion takes quadratic time
 in the worst case, so bound untrusted inputs to the identifier size.
 
 `base58check.encode(payload)` uses Bitcoin's alphabet and appends the first
