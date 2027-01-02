@@ -23,14 +23,16 @@ jobs:
         tools/text_decode_bench
       tests: |-
         .
-      floors: '{".": 60}'
+      floors: '{".": 62}'
       required: |-
         hirsel.ai/encodings@1/laws/ascii85_partial_blocks_frames_and_zeroes
         hirsel.ai/encodings@1/laws/ascii85_rejects_ambiguous_tails_and_overflow
         hirsel.ai/encodings@1/laws/base32_differential_oracle_all_lengths_and_errors
         hirsel.ai/encodings@1/laws/base32_rejects_bad_quantum_lengths_and_nonzero_tail_bits
         hirsel.ai/encodings@1/laws/base58_decode_group_boundaries
+        hirsel.ai/encodings@1/laws/base58_decode_into_appends_only_on_success
         hirsel.ai/encodings@1/laws/base58_differential_oracle_all_lengths_and_errors
+        hirsel.ai/encodings@1/laws/base58_encode_into_appends_exactly
         hirsel.ai/encodings@1/laws/base58_fixed_width_cutovers_and_read_ten_offsets
         hirsel.ai/encodings@1/laws/base58_large_carries_and_zero_prefixes
         hirsel.ai/encodings@1/laws/base58_long_power

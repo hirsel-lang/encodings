@@ -3,7 +3,7 @@ pkg_v1.Workspace(
     root_package: Some(Package(
         name: "hirsel.ai/encodings",
         version: "1.0.0",
-        min_hirsel: "0.5.0",
+        min_hirsel: "0.6.0",
         description: Some(
             "Base32, Base58Check, Bech32 and Bech32m, Z85, Ascii85, Punycode and QR Code for wire formats and identifiers.",
         ),

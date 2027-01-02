@@ -5,7 +5,7 @@ formats and identifiers, and writes and reads QR Code symbols. It depends only
 on `std@1` and needs no authority.
 
 ```sh
-hirsel add github:hirsel-lang/encodings --as enc
+hirsel add hirsel.ai/encodings@1 --as enc
 ```
 
 ```hirsel
